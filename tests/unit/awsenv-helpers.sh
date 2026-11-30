@@ -1,8 +1,6 @@
 #!/bin/sh
 
-# Unit tests for awsenv.sh helper functions: should_allocate_tty,
-# validate_mount_format, get_positional_args, and
-# cmd_mount_shadowed_by_pwd.
+# Unit tests for awsenv.sh helper functions.
 
 set -eu
 
@@ -135,6 +133,41 @@ assert_true "determine_image: package set changes the tag" "$RUN_STATUS"
 assert_eq "determine_image: package order does not change the tag" "$jq_name" "$(image_name_for "$TMP_SCRIPT" "git jq")"
 run_capture test "$base_name" != "$(image_name_for "$newer_script" "")"
 assert_true "determine_image: plugin minimum version changes the tag" "$RUN_STATUS"
-assert_contains "create_dockerfile: build enforces the plugin minimum" "$(create_dockerfile "")" "sort -V -C"
+
+# --- create_dockerfile: the build rejects a plugin older than the minimum ---
+
+assert_contains "create_dockerfile: includes the plugin version check" "$(create_dockerfile "")" "$(create_smp_version_check)"
+
+smp_bin="$TMP_DIR/smp-bin"
+mkdir -p "$smp_bin"
+
+# check_plugin <version-output> <exit-status>
+check_plugin() {
+  printf '#!/bin/sh\necho "%s"\nexit %s\n' "$1" "$2" >"$smp_bin/session-manager-plugin"
+  chmod +x "$smp_bin/session-manager-plugin"
+  run_capture env PATH="$smp_bin:$PATH" sh -c "$(create_smp_version_check)"
+}
+
+check_plugin "1.2.694.0" 0
+assert_false "version check: older plugin fails" "$RUN_STATUS"
+check_plugin "$SMP_MIN_VERSION" 0
+assert_true "version check: minimum passes" "$RUN_STATUS"
+check_plugin "1.2.1000.0" 0
+assert_true "version check: newer plugin passes numerically" "$RUN_STATUS"
+check_plugin "1.2.896.0" 1
+assert_false "version check: failing plugin fails" "$RUN_STATUS"
+
+# --- package names: nothing may alter the RUN line ---
+
+printf 'jq # json tool\n# comment\n  git\n' >"$TMP_DIR/packages"
+assert_eq "read_packages_from_file: strips comments" "jq git " "$(read_packages_from_file "$TMP_DIR/packages")"
+
+run_capture validate_package_names "gcc-c++ jq python3.11"
+assert_true "validate_package_names: accepts package names" "$RUN_STATUS"
+# shellcheck disable=SC1003,SC2016
+for bad in "jq # tool" "jq;id" 'jq$(id)' "jq && id" 'jq\'; do
+  run_capture image_name_for "$TMP_SCRIPT" "$bad"
+  assert_false "determine_image: rejects package list '$bad'" "$RUN_STATUS"
+done
 
 test_summary

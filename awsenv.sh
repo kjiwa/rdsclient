@@ -214,7 +214,7 @@ read_packages_from_file() {
   [ ! -r "$_read_file" ] && error_exit "Package file '$_read_file' is not readable"
 
   while IFS= read -r _read_line || [ -n "$_read_line" ]; do
-    _read_line=$(printf "%s" "$_read_line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    _read_line=$(printf "%s" "$_read_line" | sed 's/^[[:space:]]*//;s/[[:space:]]#.*//;s/[[:space:]]*$//')
     case "$_read_line" in
     '' | '#'*) continue ;;
     *) printf "%s " "$_read_line" ;;
@@ -228,15 +228,15 @@ merge_and_sort_packages() {
   printf "%s" "$_merge_all" | tr ' ' '\n' | grep -v '^[[:space:]]*$' | sort -u | tr '\n' ' '
 }
 
+# Package names are interpolated into the Dockerfile RUN line.
+validate_package_names() {
+  case "$1" in
+  *[!A-Za-z0-9\ ._+:/@~^=*-]*) error_exit "Invalid package name in '$1'" ;;
+  esac
+}
+
 hash_text() {
-  _hash_text="$1"
-  if command -v cksum >/dev/null 2>&1; then
-    printf "%s" "$_hash_text" | cksum | awk '{print $1}'
-  elif command -v sum >/dev/null 2>&1; then
-    printf "%s" "$_hash_text" | sum | awk '{print $1}'
-  else
-    printf "%s" "$_hash_text" | wc -c | tr -d ' '
-  fi
+  printf "%s" "$1" | cksum | awk '{print $1}'
 }
 
 generate_image_name() {
@@ -245,6 +245,12 @@ generate_image_name() {
 
 image_exists() {
   docker image inspect "$1" >/dev/null 2>&1
+}
+
+create_smp_version_check() {
+  cat <<EOF
+{ { _smp_version=\$(session-manager-plugin --version) && printf '%s\\n' "$SMP_MIN_VERSION" "\$_smp_version" | sort -V -C; } || { echo "session-manager-plugin does not meet the $SMP_MIN_VERSION minimum" >&2; exit 1; }; }
+EOF
 }
 
 create_dockerfile() {
@@ -262,11 +268,10 @@ RUN $_dockerfile_cmd && \\
     aarch64 | arm64) _smp_arch=linux_arm64 ;; \\
     *) _smp_arch=linux_64bit ;; \\
     esac && \\
-    curl -sSL -o /tmp/session-manager-plugin.rpm \\
+    curl -fsSL -o /tmp/session-manager-plugin.rpm \\
     "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/\${_smp_arch}/session-manager-plugin.rpm" && \\
     yum install -y /tmp/session-manager-plugin.rpm && \\
-    { printf '%s\\n' "$SMP_MIN_VERSION" "\$(session-manager-plugin --version)" | sort -V -C || \\
-    { echo "session-manager-plugin is older than $SMP_MIN_VERSION" >&2; exit 1; }; } && \\
+    $(create_smp_version_check) && \\
     rm -f /tmp/session-manager-plugin.rpm && \\
     yum clean all
 EOF
@@ -289,6 +294,7 @@ determine_image() {
   _det_all_pkgs="$PACKAGES $_det_file_pkgs"
   _det_sorted_pkgs=$(merge_and_sort_packages "$_det_all_pkgs")
   _det_sorted_pkgs=$(printf "%s" "$_det_sorted_pkgs" | sed 's/[[:space:]]*$//')
+  validate_package_names "$_det_sorted_pkgs"
   _det_dockerfile=$(create_dockerfile "$_det_sorted_pkgs")
   IMAGE=$(generate_image_name "$_det_dockerfile")
   build_custom_image "$_det_dockerfile" "$_det_sorted_pkgs"

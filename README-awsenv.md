@@ -46,9 +46,9 @@ See [main README](README.md#install-awsenv-as-aws-cli) for wrapper script instal
 
 ## How It Works
 
-**Image Caching**: Generates unique Docker images based on package combinations. Images are reused on subsequent runs with matching packages.
+**Image Caching**: Generates unique Docker images based on package combinations. Images are reused on subsequent runs with the same build recipe.
 
-- Images are named `awsenv-cli:<tag>`, where `<tag>` is a `cksum` checksum of the generated Dockerfile (falls back to `sum`, then a byte count, if `cksum` isn't available). A change to the base image, package list, or build steps builds a new image.
+- Images are named `awsenv-cli:<tag>`, where `<tag>` is a `cksum` checksum of the generated Dockerfile. A change to the base image reference, package list, or build steps builds a new image; new upstream releases are picked up only after the image is removed.
 - The build pulls the current base image and fails if session-manager-plugin is older than `SMP_MIN_VERSION` in `awsenv.sh`.
 - Superseded images remain until removed: `docker image ls awsenv-cli`, then `docker image rm`.
 
