@@ -14,11 +14,11 @@ Connect to EC2 instances via SSH or SSM. Filter by tags, select interactively, a
 ## Prerequisites
 
 - **AWS CLI**
-- **session-manager-plugin**
+- **session-manager-plugin** 1.2.764.0 or later
 - **SSH client**
 - **AWS credentials** with appropriate permissions
   - `ec2:DescribeInstances` for querying instances
-  - `ssm:StartSession` for SSM connections
+  - `ssm:StartSession` and `ssmmessages:OpenDataChannel` (resource `arn:aws:ssm:*:*:session/*`) for SSM connections
   - `ssm:SendCommand` and `ssm:GetCommandInvocation` for non-interactive use
 
 ## Usage

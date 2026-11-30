@@ -41,7 +41,7 @@ set -e
 assert_true "awsenv aws --version: exits successfully" "$status"
 argv=$(docker_argv)
 assert_contains "awsenv: docker run invoked" "$argv" "run"
-assert_contains "awsenv: image name passed to docker run" "$argv" "awsenv-cli:base"
+assert_contains "awsenv: image name passed to docker run" "$argv" "awsenv-cli:"
 assert_contains "awsenv: aws builtin command passed through" "$argv" "aws"
 assert_contains "awsenv: trailing --version arg passed through" "$argv" "--version"
 

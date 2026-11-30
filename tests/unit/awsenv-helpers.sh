@@ -111,4 +111,30 @@ CMD_MOUNT_DIR="/some/unrelated/dir"
 run_capture cmd_mount_shadowed_by_pwd "rw"
 assert_false "cmd_mount_shadowed_by_pwd: unrelated directory is not shadowed" "$RUN_STATUS"
 
+# --- determine_image: the tag covers everything that goes into the image ---
+
+# image_name_for <script> <packages>
+image_name_for() {
+  # A fresh shell: the script's readonly globals cannot be sourced twice.
+  sh -c '. "$1"
+    build_custom_image() { :; }
+    PACKAGES="$2"
+    PACKAGE_FILE=""
+    determine_image
+    printf "%s" "$IMAGE"' sh "$1" "$2"
+}
+
+newer_script="$TMP_DIR/awsenv-newer.sh"
+sed 's/^SMP_MIN_VERSION=.*/SMP_MIN_VERSION="99.0.0.0"/' "$TMP_SCRIPT" >"$newer_script"
+
+base_name=$(image_name_for "$TMP_SCRIPT" "")
+jq_name=$(image_name_for "$TMP_SCRIPT" "jq git")
+
+run_capture test "$base_name" != "$jq_name"
+assert_true "determine_image: package set changes the tag" "$RUN_STATUS"
+assert_eq "determine_image: package order does not change the tag" "$jq_name" "$(image_name_for "$TMP_SCRIPT" "git jq")"
+run_capture test "$base_name" != "$(image_name_for "$newer_script" "")"
+assert_true "determine_image: plugin minimum version changes the tag" "$RUN_STATUS"
+assert_contains "create_dockerfile: build enforces the plugin minimum" "$(create_dockerfile "")" "sort -V -C"
+
 test_summary
