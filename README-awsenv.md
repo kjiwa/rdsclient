@@ -46,10 +46,11 @@ See [main README](README.md#install-awsenv-as-aws-cli) for wrapper script instal
 
 ## How It Works
 
-**Image Caching**: Generates unique Docker images based on package combinations. Images are reused on subsequent runs with matching packages.
+**Image Caching**: Generates unique Docker images based on package combinations. Images are reused on subsequent runs with the same build recipe.
 
-- No packages: `awsenv-cli:base`
-- With packages: `awsenv-cli:<tag>`, where `<tag>` is a `cksum` checksum of the sorted package list (falls back to `sum`, then a byte count, if `cksum` isn't available)
+- Images are named `awsenv-cli:<tag>`, where `<tag>` is a `cksum` checksum of the generated Dockerfile. A change to the base image reference, package list, or build steps builds a new image; new upstream releases are picked up only after the image is removed.
+- The build pulls the current base image and fails if session-manager-plugin is older than `SMP_MIN_VERSION` in `awsenv.sh`.
+- Superseded images remain until removed: `docker image ls awsenv-cli`, then `docker image rm`.
 
 **AWS Credentials**: Mounts `$HOME/.aws` to `/root/.aws` with automatic read-only/read-write mode detection, and forwards every environment variable whose name starts with `AWS_` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_PROFILE`, `AWS_PAGER`, `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE`, `AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE`, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, etc.) that is set and non-empty. Configuration and SSO commands automatically receive write access for credential caching.
 
