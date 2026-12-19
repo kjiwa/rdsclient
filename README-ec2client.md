@@ -14,8 +14,9 @@ Connect to EC2 instances via SSH or SSM. Filter by tags, select interactively, a
 ## Prerequisites
 
 - **AWS CLI**
-- **session-manager-plugin** 1.2.764.0 or later
-- **SSH client**
+- **jq**
+- **session-manager-plugin** 1.2.764.0 or later (SSM sessions)
+- **SSH client** (`-c ssh`)
 - **AWS credentials** with appropriate permissions
   - `ec2:DescribeInstances` for querying instances
   - `ssm:StartSession` and `ssmmessages:OpenDataChannel` (resource `arn:aws:ssm:*:*:session/*`) for SSM connections
@@ -24,33 +25,40 @@ Connect to EC2 instances via SSH or SSM. Filter by tags, select interactively, a
 ## Usage
 
 ```
-ec2client.sh [OPTIONS]
+Usage: ec2client.sh [OPTIONS]
 
-Options:
+Optional:
   -t TAG=VALUE      Tag filter (can be specified multiple times for AND logic)
   -i INDEX|ID       Select instance by 1-based list index or instance ID
-  -c METHOD         Connection method: ssh or ssm (default: ssm)
+  -c METHOD         Connection method (ssh or ssm, default: ssm)
   -u USER           SSH user (default: ec2-user)
-  -k KEYFILE        SSH private key path
-  -s COMMAND        SSM command (default: sh). When stdin is not a
+  -k KEYFILE        SSH private key file path
+  -A                Forward the SSH agent (-c ssh only)
+  -s COMMAND        SSM command to execute (default: sh). When stdin is not a
                     terminal, runs COMMAND as root via SSM send-command, prints
                     its output, and exits with its status
-  -h                Show help
+  -h                Show this help message
 
 Environment Variables:
-  AWS_PROFILE, AWS_REGION, AWS_DEFAULT_REGION
-  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+  AWS_PROFILE              AWS profile
+  AWS_REGION               AWS region
+  AWS_DEFAULT_REGION       AWS region fallback if AWS_REGION not set
+  AWS_ACCESS_KEY_ID        AWS access key ID
+  AWS_SECRET_ACCESS_KEY    AWS secret access key
+  AWS_SESSION_TOKEN        AWS session token for temporary credentials
+
+Profile and region are resolved by the AWS CLI itself from the environment
+variables above or from ~/.aws/config; this tool passes no --profile or
+--region flags.
 
 Examples:
   ec2client.sh
   ec2client.sh -t Environment=prod
   ec2client.sh -t Environment=prod -t Team=backend
   ec2client.sh -t Environment=prod -i i-0123456789abcdef0
-  ec2client.sh -t Name=bastion -c ssh -k ~/.ssh/key.pem
+  ec2client.sh -t Name=bastion -c ssh -k ~/.ssh/mykey.pem
   ec2client.sh -t Environment=staging -s "cd; bash -l"
 ```
-
-Profile and region come entirely from the AWS CLI's own resolution: `AWS_PROFILE`, `AWS_REGION`/`AWS_DEFAULT_REGION`, and `~/.aws/config`. Select a profile with `export AWS_PROFILE=...` before running ec2client.
 
 ## Connection Methods
 
@@ -66,15 +74,15 @@ Profile and region come entirely from the AWS CLI's own resolution: `AWS_PROFILE
 ### SSH (Secure Shell)
 
 * Connects using the standard Secure Shell protocol.
-* Requires the instance to have a **public IP address** or reachable private IP (via VPN, for example).
+* Requires the instance to have a **public IP address**.
 * Requires a **security group rule allowing inbound traffic on TCP Port 22**.
-* Supports **agent forwarding** (using the `-A` flag).
+* Forwards the SSH agent only with `-A`.
 
 ## Non-interactive use
 
-`-i INDEX|ID` skips the picker. A number selects by the 1-based menu position; anything else is an exact match on the instance ID. An out-of-range index or unknown ID is an error.
+`-i INDEX|ID` skips the picker. A number selects by the 1-based menu position. Otherwise the value is an instance ID (`i-` followed by hex digits), matched exactly. An out-of-range index or unknown ID is an error.
 
-When `-s` is given and stdin is not a terminal, ec2client does not start a session. It runs COMMAND with `ssm send-command` and the `AWS-RunShellScript` document, prints stdout and stderr, and exits with the remote command's exit status. This mode needs only `aws` and `jq` locally; `session-manager-plugin` is not used. `-s` is rejected with `-c ssh`.
+When `-s` is given and stdin is not a terminal, ec2client does not start a session. It runs COMMAND with `ssm send-command` and the `AWS-RunShellScript` document, prints stdout and stderr, and exits with the remote command's exit status. `session-manager-plugin` is not used. `-s` is rejected with `-c ssh`.
 
 ```bash
 # Run a command on a selected instance
@@ -91,18 +99,7 @@ Notes:
 
 ## Tag Filtering
 
-### Syntax
-- Format: `-t key=value`
-- Multiple filters: `-t key1=value1 -t key2=value2`
-- Logic: All tags must match (AND operation)
-
-### Character Handling
-- First `=` separates key from value
-- Values can contain `=`: `-t Config=key=value` → key: `Config`, value: `key=value`
-- Keys with `=` not supported (extremely rare in practice)
-- Use quotes for spaces: `-t Name='Web Server'`
-- Values **cannot** contain `,`: EC2 filters treat a comma inside a `Values=` field as a list separator (logical OR), which would silently contradict the documented exact-match AND semantics of `-t`
-- Tag matching is case-sensitive
+`-t` takes the [same syntax as rdsclient](README-rdsclient.md#tag-filtering), with one addition: values **cannot** contain `,`. EC2 filters treat a comma inside a `Values=` field as a list separator (logical OR), which would contradict the exact-match AND semantics of `-t`.
 
 ## Examples
 
@@ -114,10 +111,10 @@ Searching for EC2 instances with 2 tag filters...
 
 1. api-server-01 (i-0123456789abcdef0): 54.123.45.67
 2. api-server-02 (i-0fedcba987654321): 54.123.45.68
-3. worker-node-01 (i-0a1b2c3d4e5f6g7h8): no-public-ip
+3. worker-node-01 (i-0a1b2c3d4e5f67890): no-public-ip
 
 Select instance (1-3): 3
-Connecting to i-0a1b2c3d4e5f6g7h8 via SSM...
+Connecting to i-0a1b2c3d4e5f67890 via SSM...
 ```
 
 ### SSM Connection (Default)
@@ -190,4 +187,4 @@ awsenv -p openssh-clients -m ~/.ssh/key.pem:/keys/key.pem:ro \
   ec2client -t Name=bastion -c ssh -k /keys/key.pem
 ```
 
-**Note**: SSM connections work without additional packages. SSH connections require the openssh-clients package.
+**Note**: The awsenv image ships jq and session-manager-plugin, so SSM connections need no additional packages. SSH connections require the openssh-clients package.

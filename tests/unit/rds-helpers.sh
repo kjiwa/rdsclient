@@ -1,8 +1,10 @@
 #!/bin/sh
 
-# Unit tests for rdsclient.sh helper functions: normalize_placeholder,
-# determine_client, and the jq-based list assembly functions
-# get_standalone_instances/get_cluster_endpoints.
+# Unit tests for rdsclient.sh: the database listing, authentication type
+# resolution, and terminal restoration.
+
+# The sourced script reads the globals and calls the stubs set here.
+# shellcheck disable=SC2034,SC2317,SC2329
 
 set -eu
 
@@ -14,81 +16,127 @@ FIXTURES_DIR="$SCRIPT_DIR/../fixtures/rds"
 # shellcheck source=../lib/extract.sh
 . "$SCRIPT_DIR/../lib/extract.sh"
 
-TMP_SCRIPT="$(mktemp)"
-cleanup() {
-  rm -f "$TMP_SCRIPT"
+export PATH="$SCRIPT_DIR/../stubs:$PATH"
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rds-helpers.XXXXXX")"
+remove_work_dir() {
+  rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap remove_work_dir EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-load_script_functions "$REPO_DIR/rdsclient.sh" "$TMP_SCRIPT"
+load_script_functions "$REPO_DIR/rdsclient.sh" "$WORK_DIR/functions.sh"
 # shellcheck source=/dev/null
-. "$TMP_SCRIPT"
+. "$WORK_DIR/functions.sh"
+trap remove_work_dir EXIT
 
-# --- normalize_placeholder ---
+# list_fixtures <instances-fixture> <clusters-fixture> [tag-value]
+# Runs the listing step in a subshell and prints DATABASE_LIST.
+list_fixtures() (
+  FIXTURE_DB_INSTANCES="$1"
+  FIXTURE_DB_CLUSTERS="$2"
+  export FIXTURE_DB_INSTANCES FIXTURE_DB_CLUSTERS
+  if [ -n "${3:-}" ]; then
+    accumulate_tags Environment "$3"
+  fi
+  query_databases 2>/dev/null
+  printf '%s\n' "$DATABASE_LIST"
+)
 
-assert_eq "normalize_placeholder: '-' becomes empty" "" "$(normalize_placeholder "-")"
-assert_eq "normalize_placeholder: passes through real values" "admin" "$(normalize_placeholder "admin")"
+field() {
+  printf '%s\n' "$1" | cut -d "$FIELD_SEPARATOR" -f"$2"
+}
 
-# --- determine_client ---
+printf '{"DBInstances":[]}' >"$WORK_DIR/no_instances.json"
+printf '{"DBClusters":[]}' >"$WORK_DIR/no_clusters.json"
+clusters="$FIXTURES_DIR/clusters_mixed.json"
 
-export ENGINE
-ENGINE="postgres"
-determine_client
-assert_eq "determine_client: postgres CLIENT" "psql" "$CLIENT"
-assert_eq "determine_client: postgres PASSWORD_ENV" "PGPASSWORD" "$PASSWORD_ENV"
+# --- listing: tags are data, not program text ---
 
-ENGINE="aurora-mysql"
-determine_client
-assert_eq "determine_client: aurora-mysql CLIENT" "mysql" "$CLIENT"
-assert_eq "determine_client: aurora-mysql PASSWORD_ENV" "MYSQL_PWD" "$PASSWORD_ENV"
+run_capture list_fixtures "$FIXTURES_DIR/instances_basic.json" "$clusters" 'x" or true or "'
+assert_false "listing: a tag value holding jq syntax matches nothing" "$RUN_STATUS"
+assert_not_contains "listing: injected tag value selects no rows" "$RUN_STDOUT" "standalone-postgres"
 
-ENGINE="oracle-se2"
-determine_client
-assert_eq "determine_client: oracle CLIENT" "sqlplus" "$CLIENT"
-assert_eq "determine_client: oracle has no PASSWORD_ENV" "" "$PASSWORD_ENV"
+tagged=$(list_fixtures "$FIXTURES_DIR/instances_basic.json" "$clusters" production)
+assert_eq "listing: tag filter keeps matching rows" "4" "$(count_lines "$tagged")"
 
-ENGINE="sqlserver-ee"
-determine_client
-assert_eq "determine_client: sqlserver CLIENT" "sqlcmd" "$CLIENT"
-assert_contains "determine_client: sqlserver uses mssql-tools18" "$DOCKER_IMAGE" "mssql-tools18"
+# --- listing: rows ---
 
-ENGINE="docdb"
-run_capture determine_client
-assert_false "determine_client: unsupported engine fails" "$RUN_STATUS"
+rows=$(list_fixtures "$FIXTURES_DIR/instances_unlistable.json" "$WORK_DIR/no_clusters.json")
+assert_not_contains "listing: an instance without an endpoint is dropped" "$rows" "creating-postgres"
+assert_not_contains "listing: an engine without a client is dropped" "$rows" "warehouse-db2"
+assert_eq "listing: the connectable instance remains" "ready-mariadb" "$(field "$rows" 1)"
+assert_eq "listing: mariadb connects with mysql" "mysql" "$(field "$rows" 10)"
 
-# --- get_standalone_instances: single-pass TSV, no separate describe call ---
+all=$(list_fixtures "$FIXTURES_DIR/instances_basic.json" "$clusters")
+assert_eq "listing: instance, aurora writer and reader, multi-az writer" "4" "$(count_lines "$all")"
+assert_eq "listing: every row has ten fields" "" \
+  "$(printf '%s\n' "$all" | awk -F "$FIELD_SEPARATOR" 'NF != 10')"
+assert_not_contains "listing: docdb is excluded" "$all" "docdb"
+assert_not_contains "listing: neptune is excluded" "$all" "neptune"
+instance=$(printf '%s\n' "$all" | sed -n 1p)
+assert_eq "listing: instances come first" "standalone-postgres" "$(field "$instance" 1)"
+assert_eq "listing: instance kind" "rds" "$(field "$instance" 4)"
+assert_eq "listing: missing DBName is empty" "" "$(field "$instance" 6)"
+assert_eq "listing: postgres connects with psql" "psql" "$(field "$instance" 10)"
+assert_contains "listing: writer precedes reader" "$(field "$(printf '%s\n' "$all" | sed -n 2p)" 3)" ".cluster-abc123"
+assert_contains "listing: reader follows writer" "$(field "$(printf '%s\n' "$all" | sed -n 3p)" 3)" ".cluster-ro-abc123"
 
-instances_json=$(jq '.DBInstances' "$FIXTURES_DIR/instances_basic.json")
-row=$(get_standalone_instances "$instances_json")
-assert_eq "get_standalone_instances: row count" "1" "$(count_lines "$row")"
-assert_contains "get_standalone_instances: identifier present" "$row" "standalone-postgres"
-assert_contains "get_standalone_instances: type is rds" "$row" "	rds	"
-db_name_field=$(printf "%s" "$row" | cut -f6)
-assert_eq "get_standalone_instances: missing DBName becomes placeholder '-'" "-" "$db_name_field"
+secret=$(list_fixtures "$FIXTURES_DIR/instances_with_secret.json" "$WORK_DIR/no_clusters.json")
+assert_contains "listing: secret ARN is captured" "$(field "$secret" 9)" "arn:aws:secretsmanager"
+assert_eq "listing: IAM disabled is captured" "false" "$(field "$secret" 8)"
 
-secret_instances_json=$(jq '.DBInstances' "$FIXTURES_DIR/instances_with_secret.json")
-secret_row=$(get_standalone_instances "$secret_instances_json")
-secret_arn_field=$(printf "%s" "$secret_row" | cut -f9)
-assert_contains "get_standalone_instances: MasterUserSecret.SecretArn is captured in the TSV" "$secret_arn_field" "arn:aws:secretsmanager"
-iam_field=$(printf "%s" "$secret_row" | cut -f8)
-assert_eq "get_standalone_instances: IAMDatabaseAuthenticationEnabled=false is captured" "false" "$iam_field"
+writer=$(
+  ENDPOINT_TYPE=writer
+  list_fixtures "$WORK_DIR/no_instances.json" "$clusters"
+)
+assert_eq "listing: writer endpoint type" "2" "$(count_lines "$writer")"
+assert_not_contains "listing: writer excludes reader endpoint" "$writer" "cluster-ro-abc123"
 
-# --- get_cluster_endpoints: single jq pass, non-RDS engines filtered ---
+reader=$(
+  ENDPOINT_TYPE=reader
+  list_fixtures "$WORK_DIR/no_instances.json" "$clusters"
+)
+assert_eq "listing: reader skips clusters without a reader" "1" "$(count_lines "$reader")"
 
-clusters_json=$(jq '.DBClusters' "$FIXTURES_DIR/clusters_mixed.json")
-rows=$(get_cluster_endpoints "$clusters_json" "")
-assert_eq "get_cluster_endpoints: docdb/neptune filtered, aurora writer+reader, multiaz writer" "3" "$(count_lines "$rows")"
-assert_not_contains "get_cluster_endpoints: docdb is excluded" "$rows" "docdb"
-assert_not_contains "get_cluster_endpoints: neptune is excluded" "$rows" "neptune"
-assert_contains "get_cluster_endpoints: aurora writer endpoint present" "$rows" "analytics-cluster.cluster-abc123"
-assert_contains "get_cluster_endpoints: aurora reader endpoint present" "$rows" "analytics-cluster.cluster-ro-abc123"
-assert_contains "get_cluster_endpoints: multi-az postgres cluster present" "$rows" "multiaz-postgres-cluster"
+# --- authentication type precedence ---
 
-writer_only=$(get_cluster_endpoints "$clusters_json" "writer")
-assert_eq "get_cluster_endpoints: writer-only endpoint_type filters reader rows" "2" "$(count_lines "$writer_only")"
-assert_not_contains "get_cluster_endpoints: writer-only excludes reader endpoint" "$writer_only" "cluster-ro-abc123"
+# resolved_auth <client> <-a> <-u> <iam-enabled> <secret-arn>
+resolved_auth() (
+  CLIENT="$1"
+  AUTH_TYPE="$2"
+  DB_USER="$3"
+  IAM_ENABLED="$4"
+  SECRET_ARN="$5"
+  resolve_auth_type 2>/dev/null
+  printf '%s' "$AUTH_TYPE"
+)
 
-reader_only=$(get_cluster_endpoints "$clusters_json" "reader")
-assert_eq "get_cluster_endpoints: reader-only skips clusters without a reader" "1" "$(count_lines "$reader_only")"
+assert_eq "auth: -a wins" "secret" "$(resolved_auth psql secret bob true arn)"
+assert_eq "auth: -u means manual" "manual" "$(resolved_auth psql "" bob true arn)"
+assert_eq "auth: then IAM" "iam" "$(resolved_auth psql "" "" true arn)"
+assert_eq "auth: then secret" "secret" "$(resolved_auth psql "" "" false arn)"
+assert_eq "auth: then manual" "manual" "$(resolved_auth psql "" "" false "")"
+
+# --- an interrupted password prompt restores terminal echo ---
+
+set +e
+(
+  set -e
+  trap cleanup EXIT
+  stty() { printf '%s\n' "$*" >>"$WORK_DIR/stty.log"; }
+  read() { exit 130; }
+  read_password
+) >/dev/null 2>&1
+set -e
+assert_eq "cleanup: restores echo after an interrupted prompt" "echo" "$(tail -n 1 "$WORK_DIR/stty.log")"
+
+# --- a manual password keeps its surrounding spaces ---
+
+sed 's| </dev/tty||' "$WORK_DIR/functions.sh" >"$WORK_DIR/notty.sh"
+password=$(printf '  pa ss  \n' | sh -c '. "$1"; stty() { :; }; read_password 2>/dev/null
+  printf "[%s]" "$FINAL_PASSWORD"' sh "$WORK_DIR/notty.sh")
+assert_eq "read_password: leading and trailing spaces survive" "[  pa ss  ]" "$password"
 
 test_summary

@@ -31,8 +31,15 @@ SMP_MIN_VERSION="1.2.764.0"
 readonly SMP_MIN_VERSION
 IMAGE_PREFIX="awsenv-cli"
 readonly IMAGE_PREFIX
-MOUNT_SEPARATOR="$(printf '\036')"
-readonly MOUNT_SEPARATOR
+TTY_MODE="${AWSENV_TTY:-auto}"
+readonly TTY_MODE
+AWS_DIR_MODE="${AWSENV_AWS_DIR_MODE:-auto}"
+readonly AWS_DIR_MODE
+PWD_MODE="${AWSENV_PWD_MODE:-rw}"
+readonly PWD_MODE
+# shellcheck disable=SC2016
+SMP_VERSION_CHECK='{ { _smp_version=$(session-manager-plugin --version) && printf "%s\n" "$SMP_MIN_VERSION" "$_smp_version" | sort -V -C; } || { echo "session-manager-plugin does not meet the $SMP_MIN_VERSION minimum" >&2; exit 1; }; }'
+readonly SMP_VERSION_CHECK
 
 usage() {
   _usage_exit_code="${1:-1}"
@@ -41,7 +48,7 @@ usage() {
 Usage: $0 [OPTIONS] <command> [args...]
 
 Optional:
-  -p PACKAGE        Additional package to install (can be specified multiple times)
+  -p PACKAGE        Additional package to install (repeatable)
   -f FILE           File containing packages to install (one per line)
   -m MOUNT          Mount path as <local_path>:<docker_dir>[:(ro|rw)]
                     <local_path> may be a directory or a file
@@ -50,15 +57,16 @@ Optional:
   -h                Show this help message
 
 Environment Variables:
-  AWSENV_TTY            Control TTY allocation (always|never|auto, default: auto)
+  AWSENV_TTY            TTY allocation (always|never|auto, default: auto)
   AWSENV_AWS_DIR_MODE   Control AWS directory mount (ro|rw|auto, default: auto)
-                        'auto' uses read-write for configure/sso commands
+                        'auto' uses read-write for aws configure and sso
+                        commands and for SSO or role profiles
   AWSENV_PWD_MODE       Control current directory mount (rw|ro|off, default: rw)
 
 Examples:
   $0 aws s3 ls
   $0 -p vim ./my-script.sh
-  $0 -f packages.txt ./rdsclient.sh -t Environment -v prod
+  $0 -f packages.txt ./ec2client.sh -t Environment=prod
   $0 -m \$(pwd)/logs:/logs:ro -m /data:/mnt/data:rw ./process.sh
   AWSENV_TTY=never $0 aws ec2 describe-instances
   $0 aws configure sso
@@ -76,18 +84,8 @@ error_exit() {
 }
 # --- END SHARED: error_exit ---
 
-is_valid_identifier() {
-  case "$1" in
-  *[!A-Za-z0-9_]* | [0-9]* | "") return 1 ;;
-  *) return 0 ;;
-  esac
-}
-
 validate_command_name() {
-  case "$1" in
-  *[\'\"\`\$\&\|\;\<\>\(\)\{\}\[\]]*) error_exit "Command name contains invalid characters" ;;
-  "") error_exit "Command name cannot be empty" ;;
-  esac
+  [ -n "$1" ] || error_exit "Command name cannot be empty"
 }
 
 validate_docker_path() {
@@ -102,9 +100,11 @@ validate_mount_format() {
 
   _vmf_old_ifs="$IFS"
   IFS=":"
+  set -f
 
   # shellcheck disable=SC2086
   set -- $_vmf_mount
+  set +f
   IFS="$_vmf_old_ifs"
 
   _vmf_count=$#
@@ -130,41 +130,32 @@ validate_mount_format() {
 }
 
 validate_mounts() {
-  [ -z "$MOUNTS" ] && return 0
-
-  _vm_old_ifs="$IFS"
-  IFS="$MOUNT_SEPARATOR"
-
-  # shellcheck disable=SC2086
-  set -- $MOUNTS
-  IFS="$_vm_old_ifs"
-
-  for _vm_mount in "$@"; do
-    [ -n "$_vm_mount" ] && validate_mount_format "$_vm_mount"
-  done
+  while IFS= read -r _vm_mount; do
+    [ -n "$_vm_mount" ] || continue
+    validate_mount_format "$_vm_mount"
+  done <<EOF
+$MOUNTS
+EOF
 }
 
 validate_aws_dir_mode() {
-  _vadm_mode="${AWSENV_AWS_DIR_MODE:-auto}"
-  case "$_vadm_mode" in
+  case "$AWS_DIR_MODE" in
   auto | ro | rw) ;;
-  *) error_exit "Invalid AWSENV_AWS_DIR_MODE '$_vadm_mode'. Expected 'auto', 'ro', or 'rw'" ;;
+  *) error_exit "Invalid AWSENV_AWS_DIR_MODE '$AWS_DIR_MODE'. Expected 'auto', 'ro', or 'rw'" ;;
   esac
 }
 
 validate_pwd_mode() {
-  _vpm_mode="${AWSENV_PWD_MODE:-rw}"
-  case "$_vpm_mode" in
+  case "$PWD_MODE" in
   rw | ro | off) ;;
-  *) error_exit "Invalid AWSENV_PWD_MODE '$_vpm_mode'. Expected 'rw', 'ro', or 'off'" ;;
+  *) error_exit "Invalid AWSENV_PWD_MODE '$PWD_MODE'. Expected 'rw', 'ro', or 'off'" ;;
   esac
 }
 
 validate_tty_mode() {
-  _vtm_mode="${AWSENV_TTY:-auto}"
-  case "$_vtm_mode" in
+  case "$TTY_MODE" in
   always | never | auto) ;;
-  *) error_exit "Invalid AWSENV_TTY '$_vtm_mode'. Expected 'always', 'never', or 'auto'" ;;
+  *) error_exit "Invalid AWSENV_TTY '$TTY_MODE'. Expected 'always', 'never', or 'auto'" ;;
   esac
 }
 
@@ -176,7 +167,7 @@ validate_parameters() {
   validate_tty_mode
 }
 
-parse_arguments() {
+parse_options() {
   PACKAGES=""
   PACKAGE_FILE=""
   MOUNTS=""
@@ -189,7 +180,8 @@ parse_arguments() {
       if [ -z "$MOUNTS" ]; then
         MOUNTS="$OPTARG"
       else
-        MOUNTS="$MOUNTS${MOUNT_SEPARATOR}$OPTARG"
+        MOUNTS="$MOUNTS
+$OPTARG"
       fi
       ;;
     h) usage 0 ;;
@@ -197,15 +189,7 @@ parse_arguments() {
     esac
   done
 
-  shift $((OPTIND - 1))
-  if [ $# -eq 0 ]; then
-    error_exit "No command specified"
-  fi
-
-  CMD="$1"
-  shift
-
-  CMD_ARGS_START=$((OPTIND + 1))
+  OPTIONS_END=$((OPTIND - 1))
 }
 
 read_packages_from_file() {
@@ -247,34 +231,24 @@ image_exists() {
   docker image inspect "$1" >/dev/null 2>&1
 }
 
-create_smp_version_check() {
-  cat <<EOF
-{ { _smp_version=\$(session-manager-plugin --version) && printf '%s\\n' "$SMP_MIN_VERSION" "\$_smp_version" | sort -V -C; } || { echo "session-manager-plugin does not meet the $SMP_MIN_VERSION minimum" >&2; exit 1; }; }
-EOF
-}
-
+# session-manager-plugin ships per-architecture RPMs, so the build asks for the
+# image's architecture, not the host's.
 create_dockerfile() {
-  _dockerfile_pkgs="$1"
-  _dockerfile_cmd="yum install -y unzip"
-  [ -n "$_dockerfile_pkgs" ] && _dockerfile_cmd="$_dockerfile_cmd $_dockerfile_pkgs"
-
-  # session-manager-plugin ships separate x86_64 and arm64 RPMs; detect the
-  # image's own architecture at build time rather than the host's, since a
-  # buildx --platform build can target an architecture the host doesn't have.
-  cat <<EOF
-FROM $BASE_IMAGE
-RUN $_dockerfile_cmd && \\
-    case "\$(uname -m)" in \\
-    aarch64 | arm64) _smp_arch=linux_arm64 ;; \\
-    *) _smp_arch=linux_64bit ;; \\
-    esac && \\
-    curl -fsSL -o /tmp/session-manager-plugin.rpm \\
-    "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/\${_smp_arch}/session-manager-plugin.rpm" && \\
-    yum install -y /tmp/session-manager-plugin.rpm && \\
-    $(create_smp_version_check) && \\
-    rm -f /tmp/session-manager-plugin.rpm && \\
-    yum clean all
+  printf 'FROM %s\nARG PACKAGES="%s"\nARG SMP_MIN_VERSION="%s"\n' \
+    "$BASE_IMAGE" "$1" "$SMP_MIN_VERSION"
+  cat <<'EOF'
+RUN yum install -y unzip $PACKAGES && \
+    case "$(uname -m)" in \
+    aarch64 | arm64) _smp_arch=linux_arm64 ;; \
+    *) _smp_arch=linux_64bit ;; \
+    esac && \
+    curl -fsSL -o /tmp/session-manager-plugin.rpm \
+    "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/${_smp_arch}/session-manager-plugin.rpm" && \
+    yum install -y /tmp/session-manager-plugin.rpm && \
+    rm -f /tmp/session-manager-plugin.rpm && \
+    yum clean all && \
 EOF
+  printf '    %s\n' "$SMP_VERSION_CHECK"
 }
 
 build_custom_image() {
@@ -324,9 +298,10 @@ canonicalize_path() {
   _canon_path="$1"
   [ ! -e "$_canon_path" ] && return 1
 
-  cd -P "$(dirname "$_canon_path")" >/dev/null 2>&1 || return 1
-  printf "%s/%s" "$(pwd -P)" "$(basename "$_canon_path")"
-  cd - >/dev/null 2>&1 || true
+  (
+    cd -P "$(dirname "$_canon_path")" >/dev/null 2>&1 || exit 1
+    printf "%s/%s" "$(pwd -P)" "$(basename "$_canon_path")"
+  )
 }
 
 resolve_symlink_manually() {
@@ -392,33 +367,31 @@ resolve_command_location() {
 GLOBAL_OPTS_WITH_VALUE=" --profile --region --output --endpoint-url --ca-bundle --cli-read-timeout --cli-connect-timeout --color --query --cli-binary-format "
 readonly GLOBAL_OPTS_WITH_VALUE
 
-get_positional_args() {
-  shift $((CMD_ARGS_START - 1))
+classify_aws_command() {
+  AWS_SERVICE=""
+  AWS_OPERATION=""
+  _cac_skip_next=0
 
-  FIRST_POS=""
-  SECOND_POS=""
-  _pos_skip_next=0
-
-  for _pos_arg in "$@"; do
-    if [ "$_pos_skip_next" -eq 1 ]; then
-      _pos_skip_next=0
+  for _cac_arg in "$@"; do
+    if [ "$_cac_skip_next" -eq 1 ]; then
+      _cac_skip_next=0
       continue
     fi
 
-    case "$_pos_arg" in
+    case "$_cac_arg" in
     --*=*) continue ;;
     --*)
       case "$GLOBAL_OPTS_WITH_VALUE" in
-      *" $_pos_arg "*) _pos_skip_next=1 ;;
+      *" $_cac_arg "*) _cac_skip_next=1 ;;
       esac
       continue
       ;;
     -*) continue ;;
     *)
-      if [ -z "$FIRST_POS" ]; then
-        FIRST_POS="$_pos_arg"
-      elif [ -z "$SECOND_POS" ]; then
-        SECOND_POS="$_pos_arg"
+      if [ -z "$AWS_SERVICE" ]; then
+        AWS_SERVICE="$_cac_arg"
+      elif [ -z "$AWS_OPERATION" ]; then
+        AWS_OPERATION="$_cac_arg"
         break
       fi
       ;;
@@ -427,7 +400,6 @@ get_positional_args() {
 }
 
 has_device_code_flag() {
-  shift $((CMD_ARGS_START - 1))
   for _hdc_arg in "$@"; do
     case "$_hdc_arg" in
     --use-device-code) return 0 ;;
@@ -436,55 +408,53 @@ has_device_code_flag() {
   return 1
 }
 
-profile_needs_write_access() {
-  [ "$CMD" != "aws" ] && return 1
-  [ ! -d "$HOME/.aws" ] && return 1
+requested_profile() {
+  _rp_profile=""
 
-  _pnw_profile=""
-
-  shift $((CMD_ARGS_START - 1))
   while [ $# -gt 0 ]; do
     case "$1" in
     --profile)
-      shift
-      _pnw_profile="${1:-}"
+      _rp_profile="${2:-}"
       break
       ;;
     --profile=*)
-      _pnw_profile="${1#--profile=}"
+      _rp_profile="${1#--profile=}"
       break
       ;;
     esac
     shift
   done
 
-  [ -z "$_pnw_profile" ] && _pnw_profile="${AWS_PROFILE:-default}"
+  printf "%s" "${_rp_profile:-${AWS_PROFILE:-default}}"
+}
+
+# profile_uses_sso_or_role <config> <profile>
+profile_uses_sso_or_role() {
+  awk -v long="[profile $2]" -v short="[$2]" '/^\[/ { s = index($0, long) == 1 ? "long" : index($0, short) == 1 ? "short" : ""; seen[s] = 1; next } /^(sso_|role_arn)/ { hit[s] = 1 } END { exit !(("long" in seen) ? hit["long"] : hit["short"]) }' "$1"
+}
+
+profile_needs_write_access() {
+  [ "$CMD" != "aws" ] && return 1
+  [ ! -d "$HOME/.aws" ] && return 1
 
   _pnw_config="${AWS_CONFIG_FILE:-$HOME/.aws/config}"
   [ ! -f "$_pnw_config" ] && return 1
 
-  if grep -q "^\[profile $_pnw_profile\]" "$_pnw_config" 2>/dev/null; then
-    sed -n "/^\[profile $_pnw_profile\]/,/^\[/p" "$_pnw_config" | grep -Eq "^(sso_|role_arn)" && return 0
-  elif grep -q "^\[$_pnw_profile\]" "$_pnw_config" 2>/dev/null; then
-    sed -n "/^\[$_pnw_profile\]/,/^\[/p" "$_pnw_config" | grep -Eq "^(sso_|role_arn)" && return 0
-  fi
-
-  return 1
+  _pnw_profile=$(requested_profile "$@")
+  profile_uses_sso_or_role "$_pnw_config" "$_pnw_profile"
 }
 
 needs_aws_dir_writable() {
   [ "$CMD" != "aws" ] && return 1
 
-  get_positional_args "$@"
-
-  case "$FIRST_POS" in
+  case "$AWS_SERVICE" in
   configure)
-    case "$SECOND_POS" in
+    case "$AWS_OPERATION" in
     "" | set | sso | sso-session | import) return 0 ;;
     esac
     ;;
   sso)
-    case "$SECOND_POS" in
+    case "$AWS_OPERATION" in
     login | logout) return 0 ;;
     esac
     ;;
@@ -500,14 +470,12 @@ needs_host_network() {
 
   has_device_code_flag "$@" && return 1
 
-  get_positional_args "$@"
-
-  case "$FIRST_POS" in
+  case "$AWS_SERVICE" in
   configure)
-    test "$SECOND_POS" = "sso" && return 0
+    test "$AWS_OPERATION" = "sso" && return 0
     ;;
   sso)
-    test "$SECOND_POS" = "login" && return 0
+    test "$AWS_OPERATION" = "login" && return 0
     ;;
   esac
 
@@ -515,27 +483,17 @@ needs_host_network() {
 }
 
 should_allocate_tty() {
-  case "${AWSENV_TTY:-auto}" in
+  case "$TTY_MODE" in
   always) return 0 ;;
   never) return 1 ;;
-  *) [ -t 0 ] ;;
+  *) [ -t 0 ] && [ -t 1 ] ;;
   esac
 }
 
-determine_docker_tty_flags() {
-  if should_allocate_tty; then
-    printf "%s" "-it"
-  else
-    printf "%s" "-i"
-  fi
-}
-
 determine_aws_dir_mode() {
-  _dadm_mode="${AWSENV_AWS_DIR_MODE:-auto}"
-
-  case "$_dadm_mode" in
+  case "$AWS_DIR_MODE" in
   ro | rw)
-    printf "%s" "$_dadm_mode"
+    printf "%s" "$AWS_DIR_MODE"
     return 0
     ;;
   esac
@@ -545,30 +503,6 @@ determine_aws_dir_mode() {
   else
     printf "ro"
   fi
-}
-
-determine_pwd_mode() {
-  printf "%s" "${AWSENV_PWD_MODE:-rw}"
-}
-
-aws_credentials_mount_value() {
-  _acmv_mode="$1"
-  [ -d "$HOME/.aws" ] && printf "%s:/root/.aws:%s" "$HOME/.aws" "$_acmv_mode"
-  return 0
-}
-
-count_mounts() {
-  if [ -z "$MOUNTS" ]; then
-    printf "0"
-    return
-  fi
-
-  printf "%s" "$MOUNTS" | tr "$MOUNT_SEPARATOR" '\n' | grep -c .
-}
-
-get_mount_at_index() {
-  _gmai_idx="$1"
-  printf "%s" "$MOUNTS" | tr "$MOUNT_SEPARATOR" '\n' | sed -n "${_gmai_idx}p"
 }
 
 cmd_mount_shadowed_by_pwd() {
@@ -592,72 +526,63 @@ check_dependencies() {
   command -v docker >/dev/null 2>&1 || error_exit "docker is required but not found"
 }
 
+# list_volume_specs <aws-dir-mode>
+list_volume_specs() {
+  [ -d "$HOME/.aws" ] && printf '%s:/root/.aws:%s\n' "$HOME/.aws" "$1"
+  [ -n "$MOUNTS" ] && printf '%s\n' "$MOUNTS"
+  if [ -n "$CMD_MOUNT_DIR" ] && ! cmd_mount_shadowed_by_pwd "$PWD_MODE"; then
+    printf '%s:%s:ro\n' "$CMD_MOUNT_DIR" "$CMD_MOUNT_DIR"
+  fi
+  [ "$PWD_MODE" = "off" ] || printf '%s:%s:%s\n' "$(pwd)" "$(pwd)" "$PWD_MODE"
+}
+
+list_forwarded_env() {
+  awk 'BEGIN { for (n in ENVIRON) if (n ~ /^LC_[A-Za-z0-9_]*$/ || (n ~ /^(AWS_[A-Za-z0-9_]*|TERM|COLUMNS|LINES|COLORTERM|PAGER|LANG)$/ && ENVIRON[n] != "")) print n }'
+}
+
 run_container() {
   _rc_aws_dir_mode=$(determine_aws_dir_mode "$@")
-  _rc_pwd_mode=$(determine_pwd_mode)
-  _rc_tty_flags=$(determine_docker_tty_flags)
+  _rc_volumes=$(list_volume_specs "$_rc_aws_dir_mode")
+  _rc_env_names=$(list_forwarded_env)
+
+  # Not in a command substitution, where stdout is never a terminal.
+  _rc_tty_flags="-i"
+  should_allocate_tty && _rc_tty_flags="-it"
 
   _rc_host_network=0
   needs_host_network "$@" && _rc_host_network=1
 
-  _rc_skip_cmd_mount=0
-  cmd_mount_shadowed_by_pwd "$_rc_pwd_mode" && _rc_skip_cmd_mount=1
+  set -- -w "$(pwd)" "$IMAGE" "$CMD_PATH" "$@"
 
-  shift $((CMD_ARGS_START - 1))
-
-  set -- "$IMAGE" "$CMD_PATH" "$@"
-  set -- -w "$(pwd)" "$@"
-
-  if [ "$_rc_pwd_mode" != "off" ]; then
-    set -- -v "$(pwd):$(pwd):$_rc_pwd_mode" "$@"
-  fi
-
-  if [ "$_rc_skip_cmd_mount" -eq 0 ] && [ -n "$CMD_MOUNT_DIR" ]; then
-    set -- -v "$CMD_MOUNT_DIR:$CMD_MOUNT_DIR:ro" "$@"
-  fi
-
-  _rc_mount_count=$(count_mounts)
-  _rc_i=1
-  while [ "$_rc_i" -le "$_rc_mount_count" ]; do
-    _rc_mount=$(get_mount_at_index "$_rc_i")
-    [ -n "$_rc_mount" ] && set -- -v "$_rc_mount" "$@"
-    _rc_i=$((_rc_i + 1))
-  done
-
-  _rc_aws_mount=$(aws_credentials_mount_value "$_rc_aws_dir_mode")
-  [ -n "$_rc_aws_mount" ] && set -- -v "$_rc_aws_mount" "$@"
+  while IFS= read -r _rc_volume; do
+    [ -n "$_rc_volume" ] && set -- -v "$_rc_volume" "$@"
+  done <<EOF
+$_rc_volumes
+EOF
 
   [ "$_rc_host_network" -eq 1 ] && set -- --network host "$@"
 
-  for _rc_var in $(printenv | grep '^AWS_' | cut -d= -f1); do
-    is_valid_identifier "$_rc_var" || continue
-    _rc_val=$(printenv "$_rc_var" 2>/dev/null || true)
-    [ -n "$_rc_val" ] && set -- -e "$_rc_var" "$@"
-  done
+  while IFS= read -r _rc_env_name; do
+    [ -n "$_rc_env_name" ] && set -- -e "$_rc_env_name" "$@"
+  done <<EOF
+$_rc_env_names
+EOF
 
-  [ -n "${TERM:-}" ] && set -- -e TERM "$@"
-  [ -n "${COLUMNS:-}" ] && set -- -e COLUMNS "$@"
-  [ -n "${LINES:-}" ] && set -- -e LINES "$@"
-  [ -n "${COLORTERM:-}" ] && set -- -e COLORTERM "$@"
-  [ -n "${PAGER:-}" ] && set -- -e PAGER "$@"
-  [ -n "${LANG:-}" ] && set -- -e LANG "$@"
-
-  for _rc_var in $(printenv | grep '^LC_' | cut -d= -f1); do
-    is_valid_identifier "$_rc_var" || continue
-    set -- -e "$_rc_var" "$@"
-  done
-
-  set -- "$_rc_tty_flags" --rm --entrypoint= "$@"
-
-  exec docker run "$@"
+  exec docker run "$_rc_tty_flags" --rm --entrypoint= "$@"
 }
 
 main() {
-  parse_arguments "$@"
+  parse_options "$@"
+  shift "$OPTIONS_END"
+  [ $# -gt 0 ] || error_exit "No command specified"
+  CMD="$1"
+  shift
+
   validate_parameters
   check_dependencies
   determine_image
   resolve_command_location
+  classify_aws_command "$@"
   run_container "$@"
 }
 

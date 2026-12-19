@@ -11,13 +11,17 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck source=../lib/extract.sh
 . "$SCRIPT_DIR/../lib/extract.sh"
 
-TMP_SCRIPT="$(mktemp)"
-TMP_DIR="$(mktemp -d)"
+TMP_SCRIPT="$(mktemp "${TMPDIR:-/tmp}/awsenv-helpers.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/awsenv-helpers.XXXXXX")"
+# TMPDIR may end in a slash; awsenv compares canonical paths.
+TMP_DIR="$(cd "$TMP_DIR" && pwd)"
 cleanup() {
   rm -f "$TMP_SCRIPT"
   rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 load_script_functions "$REPO_DIR/awsenv.sh" "$TMP_SCRIPT"
 # shellcheck source=/dev/null
@@ -25,19 +29,17 @@ load_script_functions "$REPO_DIR/awsenv.sh" "$TMP_SCRIPT"
 
 # --- should_allocate_tty: auto mode must not always allocate ---
 
-export AWSENV_TTY
-AWSENV_TTY=always
-run_capture should_allocate_tty
+# allocates_tty <mode>
+allocates_tty() {
+  # A fresh shell: AWSENV_TTY is read once, when the script loads.
+  run_capture env AWSENV_TTY="$1" sh -c '. "$1"; should_allocate_tty' sh "$TMP_SCRIPT" </dev/null
+}
+
+allocates_tty always
 assert_true "should_allocate_tty: always mode allocates" "$RUN_STATUS"
-
-AWSENV_TTY=never
-run_capture should_allocate_tty
+allocates_tty never
 assert_false "should_allocate_tty: never mode does not allocate" "$RUN_STATUS"
-
-# auto mode with stdin redirected from a non-tty (this test process's stdin
-# when run under the test harness is never a real terminal)
-AWSENV_TTY=auto
-run_capture should_allocate_tty </dev/null
+allocates_tty auto
 assert_false "should_allocate_tty: auto mode with non-tty stdin does not allocate" "$RUN_STATUS"
 
 # --- validate_mount_format: accept files as well as directories ---
@@ -65,26 +67,52 @@ assert_false "validate_mount_format rejects a nonexistent path" "$RUN_STATUS"
 run_capture validate_mount_format "onlyonefield"
 assert_false "validate_mount_format rejects too few fields" "$RUN_STATUS"
 
-# --- get_positional_args: skip values of global AWS CLI options ---
+# --- classify_aws_command: skip values of global AWS CLI options ---
 
-export CMD CMD_ARGS_START
-CMD="aws"
-CMD_ARGS_START=2
-get_positional_args "aws" "sso" "login"
-assert_eq "get_positional_args: simple case (first)" "sso" "$FIRST_POS"
-assert_eq "get_positional_args: simple case (second)" "login" "$SECOND_POS"
+classify_aws_command sso login
+assert_eq "classify_aws_command: simple case (service)" "sso" "$AWS_SERVICE"
+assert_eq "classify_aws_command: simple case (operation)" "login" "$AWS_OPERATION"
 
-get_positional_args "aws" "--profile" "myprofile" "sso" "login"
-assert_eq "get_positional_args: skips --profile VALUE (first)" "sso" "$FIRST_POS"
-assert_eq "get_positional_args: skips --profile VALUE (second)" "login" "$SECOND_POS"
+classify_aws_command --profile myprofile sso login
+assert_eq "classify_aws_command: skips --profile VALUE (service)" "sso" "$AWS_SERVICE"
+assert_eq "classify_aws_command: skips --profile VALUE (operation)" "login" "$AWS_OPERATION"
 
-get_positional_args "aws" "--profile=myprofile" "sso" "login"
-assert_eq "get_positional_args: skips --profile=VALUE (first)" "sso" "$FIRST_POS"
-assert_eq "get_positional_args: skips --profile=VALUE (second)" "login" "$SECOND_POS"
+classify_aws_command --profile=myprofile sso login
+assert_eq "classify_aws_command: skips --profile=VALUE (service)" "sso" "$AWS_SERVICE"
+assert_eq "classify_aws_command: skips --profile=VALUE (operation)" "login" "$AWS_OPERATION"
 
-get_positional_args "aws" "--region" "us-east-1" "configure" "sso"
-assert_eq "get_positional_args: skips --region VALUE (first)" "configure" "$FIRST_POS"
-assert_eq "get_positional_args: skips --region VALUE (second)" "sso" "$SECOND_POS"
+classify_aws_command --region us-east-1 configure sso
+assert_eq "classify_aws_command: skips --region VALUE (service)" "configure" "$AWS_SERVICE"
+assert_eq "classify_aws_command: skips --region VALUE (operation)" "sso" "$AWS_OPERATION"
+
+# --- requested_profile and profile_uses_sso_or_role ---
+
+unset AWS_PROFILE
+assert_eq "requested_profile: --profile VALUE" "dev/admin" "$(requested_profile s3 ls --profile dev/admin)"
+assert_eq "requested_profile: --profile=VALUE" "a.b" "$(requested_profile --profile=a.b s3 ls)"
+assert_eq "requested_profile: defaults to AWS_PROFILE" "fromenv" "$(AWS_PROFILE=fromenv requested_profile s3 ls)"
+assert_eq "requested_profile: falls back to default" "default" "$(requested_profile s3 ls)"
+
+config="$TMP_DIR/config"
+printf '%s\n' \
+  '[default]' 'role_arn = arn' \
+  '[profile dev/admin]' 'sso_session = corp' \
+  '[profile aXb]' 'sso_session = corp' \
+  '[profile plain]' 'region = us-east-1' \
+  '[bare]' 'sso_start_url = url' >"$config"
+
+run_capture profile_uses_sso_or_role "$config" dev/admin
+assert_true "profile_uses_sso_or_role: name with a slash" "$RUN_STATUS"
+run_capture profile_uses_sso_or_role "$config" a.b
+assert_false "profile_uses_sso_or_role: a.b does not match [profile aXb]" "$RUN_STATUS"
+run_capture profile_uses_sso_or_role "$config" default
+assert_true "profile_uses_sso_or_role: [default] section" "$RUN_STATUS"
+run_capture profile_uses_sso_or_role "$config" bare
+assert_true "profile_uses_sso_or_role: header without the profile word" "$RUN_STATUS"
+run_capture profile_uses_sso_or_role "$config" plain
+assert_false "profile_uses_sso_or_role: settings of a later section do not count" "$RUN_STATUS"
+run_capture profile_uses_sso_or_role "$config" absent
+assert_false "profile_uses_sso_or_role: absent profile" "$RUN_STATUS"
 
 # --- cmd_mount_shadowed_by_pwd ---
 
@@ -136,7 +164,10 @@ assert_true "determine_image: plugin minimum version changes the tag" "$RUN_STAT
 
 # --- create_dockerfile: the build rejects a plugin older than the minimum ---
 
-assert_contains "create_dockerfile: includes the plugin version check" "$(create_dockerfile "")" "$(create_smp_version_check)"
+dockerfile=$(create_dockerfile "git jq")
+assert_contains "create_dockerfile: includes the plugin version check" "$dockerfile" "$SMP_VERSION_CHECK"
+assert_contains "create_dockerfile: passes packages as a build argument" "$dockerfile" 'ARG PACKAGES="git jq"'
+assert_contains "create_dockerfile: passes the minimum as a build argument" "$dockerfile" "ARG SMP_MIN_VERSION=\"$SMP_MIN_VERSION\""
 
 smp_bin="$TMP_DIR/smp-bin"
 mkdir -p "$smp_bin"
@@ -145,7 +176,7 @@ mkdir -p "$smp_bin"
 check_plugin() {
   printf '#!/bin/sh\necho "%s"\nexit %s\n' "$1" "$2" >"$smp_bin/session-manager-plugin"
   chmod +x "$smp_bin/session-manager-plugin"
-  run_capture env PATH="$smp_bin:$PATH" sh -c "$(create_smp_version_check)"
+  run_capture env PATH="$smp_bin:$PATH" SMP_MIN_VERSION="$SMP_MIN_VERSION" sh -c "$SMP_VERSION_CHECK"
 }
 
 check_plugin "1.2.694.0" 0
@@ -159,15 +190,24 @@ assert_false "version check: failing plugin fails" "$RUN_STATUS"
 
 # --- package names: nothing may alter the RUN line ---
 
-printf 'jq # json tool\n# comment\n  git\n' >"$TMP_DIR/packages"
+printf '%s\n' "jq # json tool" "# comment" "  git" >"$TMP_DIR/packages"
 assert_eq "read_packages_from_file: strips comments" "jq git " "$(read_packages_from_file "$TMP_DIR/packages")"
 
 run_capture validate_package_names "gcc-c++ jq python3.11"
 assert_true "validate_package_names: accepts package names" "$RUN_STATUS"
-# shellcheck disable=SC1003,SC2016
-for bad in "jq # tool" "jq;id" 'jq$(id)' "jq && id" 'jq\'; do
+while IFS= read -r bad; do
   run_capture image_name_for "$TMP_SCRIPT" "$bad"
   assert_false "determine_image: rejects package list '$bad'" "$RUN_STATUS"
-done
+done <"$SCRIPT_DIR/../fixtures/awsenv/bad-packages"
+
+# --- validate_mount_format: fields are not glob patterns ---
+
+mkdir "$TMP_DIR/glob*" "$TMP_DIR/globbed"
+run_capture validate_mount_format "$TMP_DIR/glob*:/container/dir"
+assert_true "validate_mount_format takes a glob character literally" "$RUN_STATUS"
+assert_not_contains "validate_mount_format restores globbing" "$(
+  validate_mount_format "$test_dir:/container/dir"
+  printf '%s' "$-"
+)" "f"
 
 test_summary

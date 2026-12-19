@@ -1,17 +1,8 @@
 #!/bin/sh
 
-# Drift check for the "fully standalone but deduplicated by convention"
-# strategy used by ec2client.sh/rdsclient.sh (and any other script in the
-# repo root): functions shared across scripts are kept byte-identical inside
-# fenced marker comments:
-#
-#   # --- BEGIN SHARED: <name> ---
-#   ...function body...
-#   # --- END SHARED: <name> ---
-#
-# This script finds every marker name used anywhere in the repo root's *.sh
-# files, and for each one that appears in more than one file, verifies all
-# copies are byte-identical. It fails (non-zero exit) on any mismatch.
+# Root scripts stay standalone, so functions they share are duplicated between
+# "# --- BEGIN SHARED: <name> ---" and "# --- END SHARED: <name> ---" markers.
+# Fails when a marker is unclosed or two copies of a block differ.
 
 set -eu
 
@@ -20,77 +11,94 @@ readonly SCRIPT_DIR
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly REPO_DIR
 
-extract_block() {
-  _extract_file="$1"
-  _extract_marker="$2"
-  awk -v m="$_extract_marker" '
-    index($0, "BEGIN SHARED: " m " ---") { p = 1; next }
-    index($0, "END SHARED: " m " ---") { p = 0 }
-    p { print }
-  ' "$_extract_file"
+TMP_REFERENCE=""
+TMP_COPY=""
+CHECKED=0
+FAILURES=0
+
+cleanup() {
+  rm -f "$TMP_REFERENCE" "$TMP_COPY"
 }
 
-list_markers() {
-  _list_file="$1"
-  grep -o 'BEGIN SHARED: [A-Za-z0-9_-]*' "$_list_file" 2>/dev/null | sed 's/^BEGIN SHARED: //'
+list_root_scripts() {
+  for _list_root_scripts_file in "$REPO_DIR"/*.sh; do
+    [ -f "$_list_root_scripts_file" ] || continue
+    printf '%s\n' "$_list_root_scripts_file"
+  done
+}
+
+list_marker_names() {
+  _list_marker_names_status=0
+  _list_marker_names_lines=$(grep -h -o -E '(BEGIN|END) SHARED: [A-Za-z0-9_-]+' "$REPO_DIR"/*.sh) ||
+    _list_marker_names_status=$?
+  [ "$_list_marker_names_status" -le 1 ] || return "$_list_marker_names_status"
+  [ -n "$_list_marker_names_lines" ] || return 0
+  printf '%s\n' "$_list_marker_names_lines" | sed 's/^.* SHARED: //' | sort -u
+}
+
+check_markers_balanced() {
+  _check_balanced_marker="$1"
+  _check_balanced_scripts="$2"
+  while IFS= read -r _check_balanced_file; do
+    _check_balanced_begins=$(grep -c "BEGIN SHARED: $_check_balanced_marker ---" "$_check_balanced_file") || true
+    _check_balanced_ends=$(grep -c "END SHARED: $_check_balanced_marker ---" "$_check_balanced_file") || true
+    if [ "$_check_balanced_begins" -ne "$_check_balanced_ends" ]; then
+      echo "UNBALANCED: shared block '$_check_balanced_marker' in $_check_balanced_file"
+      FAILURES=$((FAILURES + 1))
+    fi
+  done <<SCRIPTS
+$_check_balanced_scripts
+SCRIPTS
+}
+
+compare_marker() {
+  _compare_marker="$1"
+  _compare_scripts="$2"
+  _compare_reference=""
+  while IFS= read -r _compare_file; do
+    grep -q "BEGIN SHARED: $_compare_marker ---" "$_compare_file" || continue
+
+    if [ -z "$_compare_reference" ]; then
+      _compare_reference="$_compare_file"
+      awk -v m="$_compare_marker" -f "$SCRIPT_DIR/lib/shared-block.awk" "$_compare_file" >"$TMP_REFERENCE"
+      continue
+    fi
+
+    awk -v m="$_compare_marker" -f "$SCRIPT_DIR/lib/shared-block.awk" "$_compare_file" >"$TMP_COPY"
+    CHECKED=$((CHECKED + 1))
+
+    if ! diff -q "$TMP_REFERENCE" "$TMP_COPY" >/dev/null 2>&1; then
+      echo "DRIFT: shared block '$_compare_marker' differs between $_compare_reference and $_compare_file"
+      diff "$TMP_REFERENCE" "$TMP_COPY" || true
+      FAILURES=$((FAILURES + 1))
+    fi
+  done <<SCRIPTS
+$_compare_scripts
+SCRIPTS
 }
 
 main() {
-  _main_tmp1="$(mktemp)"
-  _main_tmp2="$(mktemp)"
-  trap 'rm -f "$_main_tmp1" "$_main_tmp2"' EXIT INT TERM HUP
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  TMP_REFERENCE="$(mktemp "${TMPDIR:-/tmp}/check-shared.XXXXXX")"
+  TMP_COPY="$(mktemp "${TMPDIR:-/tmp}/check-shared.XXXXXX")"
 
-  _main_scripts=""
-  for _main_f in "$REPO_DIR"/*.sh; do
-    [ -f "$_main_f" ] || continue
-    _main_scripts="$_main_scripts $_main_f"
+  _main_scripts=$(list_root_scripts)
+  _main_markers=$(list_marker_names)
+
+  for _main_marker in $_main_markers; do
+    check_markers_balanced "$_main_marker" "$_main_scripts"
+    compare_marker "$_main_marker" "$_main_scripts"
   done
 
-  _main_all_markers=""
-  for _main_f in $_main_scripts; do
-    _main_file_markers=$(list_markers "$_main_f") || true
-    [ -n "$_main_file_markers" ] && _main_all_markers="$_main_all_markers
-$_main_file_markers"
-  done
-
-  _main_unique_markers=$(printf "%s\n" "$_main_all_markers" | grep -v '^$' | sort -u || true)
-
-  _main_failures=0
-  _main_checked=0
-
-  if [ -z "$_main_unique_markers" ]; then
-    echo "check-shared.sh: no SHARED markers found"
+  if [ "$FAILURES" -gt 0 ]; then
+    echo "check-shared.sh: $FAILURES shared block failure(s)"
   else
-    for _main_marker in $_main_unique_markers; do
-      _main_reference_file=""
-      for _main_f in $_main_scripts; do
-        grep -q "BEGIN SHARED: $_main_marker ---" "$_main_f" 2>/dev/null || continue
-
-        if [ -z "$_main_reference_file" ]; then
-          _main_reference_file="$_main_f"
-          extract_block "$_main_f" "$_main_marker" >"$_main_tmp1"
-          continue
-        fi
-
-        extract_block "$_main_f" "$_main_marker" >"$_main_tmp2"
-        _main_checked=$((_main_checked + 1))
-
-        if ! diff -q "$_main_tmp1" "$_main_tmp2" >/dev/null 2>&1; then
-          echo "DRIFT: shared block '$_main_marker' differs between $_main_reference_file and $_main_f"
-          diff "$_main_tmp1" "$_main_tmp2" || true
-          _main_failures=$((_main_failures + 1))
-        fi
-      done
-    done
+    printf 'check-shared.sh: %d marker(s) verified byte-identical across copies\n' "$CHECKED"
   fi
 
-  if [ "$_main_failures" -gt 0 ]; then
-    echo "check-shared.sh: $_main_failures shared block(s) drifted"
-  else
-    printf "check-shared.sh: %d marker(s) verified byte-identical across copies\n" "$_main_checked"
-  fi
-
-  [ "$_main_failures" -eq 0 ]
+  [ "$FAILURES" -eq 0 ]
 }
 
 main "$@"

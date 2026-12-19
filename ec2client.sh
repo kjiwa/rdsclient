@@ -24,9 +24,28 @@
 
 set -eu
 
+# --- BEGIN SHARED: field_separator ---
+# Tab is IFS whitespace, so `read` drops an empty tab-separated field.
+FIELD_SEPARATOR=$(printf '\037')
+# shellcheck disable=SC2034
+readonly FIELD_SEPARATOR
+# --- END SHARED: field_separator ---
+
+# shellcheck disable=SC2016
+readonly INSTANCE_ROWS_JQ='
+  [.Reservations[].Instances[] | {
+    id: .InstanceId,
+    name: (first(.Tags[]? | select(.Key == "Name") | .Value) // "" | gsub("[[:cntrl:]]"; " ")),
+    ip: (.PublicIpAddress // "")
+  }]
+  | sort_by(.name, .id)[]
+  | [.id, .name, .ip]
+  | join($separator)'
+
 CONNECT_METHOD="ssm"
 SSH_USER="ec2-user"
 SSH_KEY_FILE=""
+SSH_FORWARD_AGENT=0
 TAG_KEYS=""
 TAG_VALUES=""
 TAG_COUNT=0
@@ -35,6 +54,10 @@ SELECTED_IP=""
 SSM_COMMAND="sh"
 SSM_COMMAND_GIVEN=0
 SELECTOR=""
+PARSED_KEY=""
+PARSED_VALUE=""
+TAG_KEY_AT_INDEX=""
+TAG_VALUE_AT_INDEX=""
 
 usage() {
   _usage_exit_code="${1:-1}"
@@ -48,6 +71,7 @@ Optional:
   -c METHOD         Connection method (ssh or ssm, default: ssm)
   -u USER           SSH user (default: ec2-user)
   -k KEYFILE        SSH private key file path
+  -A                Forward the SSH agent (-c ssh only)
   -s COMMAND        SSM command to execute (default: sh). When stdin is not a
                     terminal, runs COMMAND as root via SSM send-command, prints
                     its output, and exits with its status
@@ -138,6 +162,11 @@ reject_comma_in_tag_value() {
   esac
 }
 
+# EC2 filters read * and ? as wildcards unless backslash-escaped.
+escape_filter_value() {
+  printf "%s" "$1" | sed 's/[\\*?]/\\&/g'
+}
+
 # --- BEGIN SHARED: accumulate_tags ---
 accumulate_tags() {
   _acc_key="$1"
@@ -166,7 +195,7 @@ get_tag_at_index() {
 # --- END SHARED: get_tag_at_index ---
 
 parse_options() {
-  while getopts "t:i:c:u:k:s:h" _parse_opt; do
+  while getopts "t:i:c:u:k:s:Ah" _parse_opt; do
     case "$_parse_opt" in
     t)
       parse_tag_argument "$OPTARG"
@@ -181,6 +210,7 @@ parse_options() {
     c) CONNECT_METHOD="$OPTARG" ;;
     u) SSH_USER="$OPTARG" ;;
     k) SSH_KEY_FILE="$OPTARG" ;;
+    A) SSH_FORWARD_AGENT=1 ;;
     s)
       SSM_COMMAND="$OPTARG"
       SSM_COMMAND_GIVEN=1
@@ -206,19 +236,21 @@ validate_connect_method() {
 validate_ssh_key_file() {
   [ -n "$SSH_KEY_FILE" ] || return 0
   [ -f "$SSH_KEY_FILE" ] || error_exit "SSH private key file not found: $SSH_KEY_FILE"
-  case "$SSH_KEY_FILE" in
-  *[\$\`\\\"\'\ ]*) error_exit "SSH key file path contains unsafe characters" ;;
-  esac
 }
 
 validate_ssh_user() {
   case "$SSH_USER" in
-  *[\$\`\\\"\'\;\ ]*) error_exit "SSH user contains unsafe characters" ;;
   "") error_exit "SSH user cannot be empty" ;;
+  -*) error_exit "SSH user cannot start with '-': $SSH_USER" ;;
   esac
 }
 
-validate_selector() {
+validate_ssh_agent_forwarding() {
+  [ "$SSH_FORWARD_AGENT" -eq 0 ] || [ "$CONNECT_METHOD" = "ssh" ] ||
+    error_exit "-A applies only to -c ssh"
+}
+
+validate_instance_selector() {
   [ -n "$SELECTOR" ] || return 0
   printf "%s" "$SELECTOR" | grep -Eq '^([0-9]+|i-[0-9a-f]+)$' ||
     error_exit "Selector must be a list index or an instance ID (i-...): $SELECTOR"
@@ -230,15 +262,22 @@ validate_ssm_command() {
 }
 
 validate_parameters() {
-  validate_selector
+  validate_instance_selector
   validate_connect_method
   validate_ssm_command
   validate_ssh_key_file
   validate_ssh_user
+  validate_ssh_agent_forwarding
 }
 
-runs_as_command() {
-  [ "$SSM_COMMAND_GIVEN" -eq 1 ] && [ ! -t 0 ]
+connection_mode() {
+  if [ "$CONNECT_METHOD" = "ssh" ]; then
+    printf "ssh"
+  elif [ "$SSM_COMMAND_GIVEN" -eq 1 ] && [ ! -t 0 ]; then
+    printf "command"
+  else
+    printf "session"
+  fi
 }
 
 check_dependencies() {
@@ -246,15 +285,14 @@ check_dependencies() {
     command -v "$_check_tool" >/dev/null 2>&1 || error_exit "'$_check_tool' is required but not found"
   done
 
-  if [ "$CONNECT_METHOD" = "ssm" ] && ! runs_as_command; then
+  case "$(connection_mode)" in
+  session)
     command -v session-manager-plugin >/dev/null 2>&1 || error_exit "'session-manager-plugin' is required but not found"
-  fi
-
-  if [ "$CONNECT_METHOD" = "ssh" ]; then
+    ;;
+  ssh)
     command -v ssh >/dev/null 2>&1 || error_exit "'ssh' is required but not found"
-  fi
-
-  return 0
+    ;;
+  esac
 }
 
 build_tag_display_message() {
@@ -272,9 +310,8 @@ build_tag_display_message() {
   printf "EC2 instances with %d tag filters" "$TAG_COUNT"
 }
 
-normalize_none_fields() {
-  awk -F'\t' 'BEGIN { OFS = "\t" }
-    { for (i = 1; i <= NF; i++) { if ($i == "None" || $i == "null") $i = "" }; print }'
+list_instance_rows() {
+  jq -r --arg separator "$FIELD_SEPARATOR" "$INSTANCE_ROWS_JQ"
 }
 
 query_instances() {
@@ -283,25 +320,19 @@ query_instances() {
   _query_i=1
   while [ "$_query_i" -le "$TAG_COUNT" ]; do
     get_tag_at_index "$_query_i"
-    set -- "$@" "Name=tag:$TAG_KEY_AT_INDEX,Values=$TAG_VALUE_AT_INDEX"
+    _query_value=$(escape_filter_value "$TAG_VALUE_AT_INDEX")
+    set -- "$@" "Name=tag:$TAG_KEY_AT_INDEX,Values=$_query_value"
     _query_i=$((_query_i + 1))
   done
 
   _query_msg=$(build_tag_display_message)
   printf "Searching for %s...\n" "$_query_msg" >&2
 
-  # shellcheck disable=SC2016
   _query_res=$(AWSENV_TTY=never aws ec2 describe-instances \
     --filters "$@" \
-    --query 'Reservations[].Instances[].[InstanceId,Tags[?Key==`Name`].Value|[0],PublicIpAddress]' \
-    --output text) || error_exit "Failed to query EC2 instances"
+    --output json) || error_exit "Failed to query EC2 instances"
 
-  printf "%s" "$_query_res" | normalize_none_fields | sort -t"$(printf '\t')" -k2,2
-}
-
-parse_instance_list() {
-  _parse_inst_list="$1"
-  printf "%s\n" "$_parse_inst_list" | awk '{if (NF > 0) print $1}'
+  printf "%s" "$_query_res" | list_instance_rows
 }
 
 # --- BEGIN SHARED: count_lines ---
@@ -315,11 +346,6 @@ count_lines() {
   printf "%s\n" "$_count_text" | grep -c .
 }
 # --- END SHARED: count_lines ---
-
-count_instances() {
-  _count_inst_ids="$1"
-  count_lines "$_count_inst_ids"
-}
 
 display_instance_line() {
   _disp_idx="$1"
@@ -337,12 +363,13 @@ display_instances() {
 
   printf "\n" >&2
   _disp_inst_i=1
-  printf "%s\n" "$_disp_inst_list" | while IFS="$(printf '\t')" read -r _disp_inst_id _disp_inst_name _disp_inst_ip; do
-    if [ -n "$_disp_inst_id" ]; then
-      display_instance_line "$_disp_inst_i" "$_disp_inst_id" "$_disp_inst_name" "$_disp_inst_ip"
-      _disp_inst_i=$((_disp_inst_i + 1))
-    fi
-  done
+  while IFS="$FIELD_SEPARATOR" read -r _disp_inst_id _disp_inst_name _disp_inst_ip; do
+    [ -n "$_disp_inst_id" ] || continue
+    display_instance_line "$_disp_inst_i" "$_disp_inst_id" "$_disp_inst_name" "$_disp_inst_ip"
+    _disp_inst_i=$((_disp_inst_i + 1))
+  done <<EOF
+$_disp_inst_list
+EOF
 
   printf "\n" >&2
 }
@@ -399,8 +426,8 @@ resolve_selection() {
 
 select_instance() {
   _select_inst_list="$1"
-  _select_inst_ids=$(parse_instance_list "$_select_inst_list")
-  _select_inst_count=$(count_instances "$_select_inst_ids")
+  _select_inst_ids=$(printf "%s\n" "$_select_inst_list" | cut -d "$FIELD_SEPARATOR" -f1)
+  _select_inst_count=$(count_lines "$_select_inst_list")
 
   [ "$_select_inst_count" -eq 0 ] && error_exit "No instances found"
 
@@ -414,35 +441,85 @@ select_instance() {
     _select_inst_choice=$(read_user_selection "$_select_inst_count" "instance")
   fi
 
-  SELECTED_LINE=$(printf "%s\n" "$_select_inst_list" | sed -n "${_select_inst_choice}p")
-  SELECTED_ID=$(printf "%s" "$SELECTED_LINE" | cut -f1)
-  SELECTED_IP=$(printf "%s" "$SELECTED_LINE" | cut -f3)
+  _select_inst_row=$(printf "%s\n" "$_select_inst_list" | sed -n "${_select_inst_choice}p")
+  IFS="$FIELD_SEPARATOR" read -r SELECTED_ID _select_inst_name SELECTED_IP <<EOF
+$_select_inst_row
+EOF
+}
+
+# Quotes an argument for pasting into a shell.
+quote_argument() {
+  case "$1" in
+  "" | *[!A-Za-z0-9@%_+=:,./-]*)
+    printf "'%s'" "$(printf "%s" "$1" | sed "s/'/'\\\\''/g")"
+    ;;
+  *) printf "%s" "$1" ;;
+  esac
+}
+
+print_command() {
+  printf "%s" "$1" >&2
+  shift
+  for _print_arg in "$@"; do
+    printf " %s" "$(quote_argument "$_print_arg")" >&2
+  done
+  printf "\n" >&2
 }
 
 connect_ssh() {
   printf "Connecting to %s via SSH...\n" "$SELECTED_ID" >&2
   [ -z "$SELECTED_IP" ] && error_exit "Instance does not have a public IP address for SSH connection"
 
-  if [ -n "$SSH_KEY_FILE" ]; then
-    printf "ssh -A -i %s %s@%s\n" "$SSH_KEY_FILE" "$SSH_USER" "$SELECTED_IP" >&2
-    exec ssh -A -i "$SSH_KEY_FILE" "$SSH_USER@$SELECTED_IP"
-  fi
+  set -- "$SSH_USER@$SELECTED_IP"
+  [ -z "$SSH_KEY_FILE" ] || set -- -i "$SSH_KEY_FILE" "$@"
+  [ "$SSH_FORWARD_AGENT" -eq 0 ] || set -- -A "$@"
 
-  printf "ssh -A %s@%s\n" "$SSH_USER" "$SELECTED_IP" >&2
-  exec ssh -A "$SSH_USER@$SELECTED_IP"
+  print_command ssh "$@"
+  exec ssh "$@"
 }
 
-build_ssm_parameters() {
+build_interactive_command_parameters() {
   jq -nc --arg cmd "$SSM_COMMAND" '{"command":[$cmd]}'
 }
 
-connect_ssm() {
+build_run_shell_script_parameters() {
+  jq -nc --arg cmd "$SSM_COMMAND" '{"commands":[$cmd]}'
+}
+
+start_ssm_session() {
   printf "Connecting to %s via SSM...\n" "$SELECTED_ID" >&2
-  _connect_ssm_cmd_json=$(build_ssm_parameters)
+  _start_session_parameters=$(build_interactive_command_parameters)
   AWSENV_TTY=always exec aws ssm start-session \
     --target "$SELECTED_ID" \
     --document-name "AWS-StartInteractiveCommand" \
-    --parameters "$_connect_ssm_cmd_json"
+    --parameters "$_start_session_parameters"
+}
+
+# Prints the command ID.
+send_ssm_command() {
+  _send_parameters=$(build_run_shell_script_parameters)
+  AWSENV_TTY=never aws ssm send-command \
+    --instance-ids "$SELECTED_ID" \
+    --document-name "AWS-RunShellScript" \
+    --parameters "$_send_parameters" \
+    --query "Command.CommandId" \
+    --output text || error_exit "Failed to send command to $SELECTED_ID"
+}
+
+# Prints the invocation JSON.
+fetch_ssm_invocation() {
+  _fetch_command_id="$1"
+
+  # Exits non-zero for any terminal status other than Success; the invocation
+  # fetched below carries the real status and output.
+  AWSENV_TTY=never aws ssm wait command-executed \
+    --command-id "$_fetch_command_id" \
+    --instance-id "$SELECTED_ID" >&2 || true
+
+  AWSENV_TTY=never aws ssm get-command-invocation \
+    --command-id "$_fetch_command_id" \
+    --instance-id "$SELECTED_ID" \
+    --output json || error_exit "Failed to fetch result of command $_fetch_command_id"
 }
 
 report_command_failure() {
@@ -457,44 +534,34 @@ report_command_failure() {
   error_exit "Command $_rcf_id ended with status $_rcf_status"
 }
 
+# Exits with the remote command's status.
+report_ssm_invocation() {
+  _report_command_id="$1"
+  _report_invocation="$2"
+
+  printf "%s" "$_report_invocation" | jq -j '.StandardOutputContent'
+  printf "%s" "$_report_invocation" | jq -j '.StandardErrorContent' >&2
+
+  _report_status=$(printf "%s" "$_report_invocation" | jq -r '.Status')
+  _report_code=$(printf "%s" "$_report_invocation" | jq -r '.ResponseCode // -1')
+  if [ "$_report_status" != "Success" ] && [ "$_report_code" -le 0 ]; then
+    report_command_failure "$_report_command_id" "$_report_status"
+  fi
+  exit "$_report_code"
+}
+
 run_ssm_command() {
   printf "Running command on %s via SSM...\n" "$SELECTED_ID" >&2
-  _rsc_parameters=$(jq -nc --arg cmd "$SSM_COMMAND" '{"commands":[$cmd]}')
-
-  _rsc_command_id=$(AWSENV_TTY=never aws ssm send-command \
-    --instance-ids "$SELECTED_ID" \
-    --document-name "AWS-RunShellScript" \
-    --parameters "$_rsc_parameters" \
-    --query "Command.CommandId" \
-    --output text) || error_exit "Failed to send command to $SELECTED_ID"
-
-  # Exits non-zero for any terminal status other than Success; the invocation
-  # fetched below carries the real status and output.
-  AWSENV_TTY=never aws ssm wait command-executed \
-    --command-id "$_rsc_command_id" \
-    --instance-id "$SELECTED_ID" || true
-
-  _rsc_result=$(AWSENV_TTY=never aws ssm get-command-invocation \
-    --command-id "$_rsc_command_id" \
-    --instance-id "$SELECTED_ID" \
-    --output json) || error_exit "Failed to fetch result of command $_rsc_command_id"
-
-  printf "%s" "$_rsc_result" | jq -j '.StandardOutputContent'
-  printf "%s" "$_rsc_result" | jq -j '.StandardErrorContent' >&2
-
-  _rsc_status=$(printf "%s" "$_rsc_result" | jq -r '.Status')
-  _rsc_code=$(printf "%s" "$_rsc_result" | jq -r '.ResponseCode // -1')
-  if [ "$_rsc_status" != "Success" ] && [ "$_rsc_code" -le 0 ]; then
-    report_command_failure "$_rsc_command_id" "$_rsc_status"
-  fi
-  exit "$_rsc_code"
+  _run_command_id=$(send_ssm_command)
+  _run_invocation=$(fetch_ssm_invocation "$_run_command_id")
+  report_ssm_invocation "$_run_command_id" "$_run_invocation"
 }
 
 connect() {
-  case "$CONNECT_METHOD" in
+  case "$(connection_mode)" in
   ssh) connect_ssh ;;
-  ssm) connect_ssm ;;
-  *) error_exit "Connection method must be: ssh or ssm" ;;
+  session) start_ssm_session ;;
+  command) run_ssm_command ;;
   esac
 }
 
@@ -505,9 +572,6 @@ main() {
 
   _main_inst_data=$(query_instances)
   select_instance "$_main_inst_data"
-  if runs_as_command; then
-    run_ssm_command
-  fi
   connect
 }
 

@@ -19,6 +19,7 @@ This is the complete reference; for the overview, quick start, and installation,
 
 - **AWS CLI**
 - **Docker**
+- **jq**
 - **AWS credentials** with appropriate permissions
   - `rds:DescribeDBInstances` and `rds:DescribeDBClusters` for querying databases
   - `rds-db:connect` for IAM authentication
@@ -26,35 +27,45 @@ This is the complete reference; for the overview, quick start, and installation,
 
 ## Supported Databases
 
-| Engine | Client | Auth Support |
-|--------|--------|--------------|
-| PostgreSQL / Aurora PostgreSQL (standalone, Aurora, or Multi-AZ cluster) | psql | IAM, Secret, Manual |
-| MySQL / Aurora MySQL / MariaDB (standalone, Aurora, or Multi-AZ cluster) | mysql | IAM, Secret, Manual |
-| Oracle (EE, SE2, CDB variants) | sqlplus | Manual password entry only — see note below |
-| SQL Server (EE, SE, EX, Web) | sqlcmd | IAM, Secret, Manual |
+| Engine | Client | Image | Auth Support |
+|--------|--------|-------|--------------|
+| PostgreSQL / Aurora PostgreSQL (standalone, Aurora, or Multi-AZ cluster) | psql | `postgres:alpine` | IAM, Secret, Manual |
+| MySQL / Aurora MySQL / MariaDB (standalone, Aurora, or Multi-AZ cluster) | mysql | `mysql:latest` | IAM, Secret, Manual |
+| Oracle (EE, SE2, CDB variants) | sqlplus | `container-registry.oracle.com/database/instantclient:latest` | `sqlplus` password prompt |
+| SQL Server (EE, SE, EX, Web) | sqlcmd | `mcr.microsoft.com/mssql-tools18/mssql-tools` | Secret, Manual |
 
-All clients run in Docker containers with SSL enabled by default.
+Databases of other engines, and databases without an endpoint, are not listed.
 
-**Oracle password entry**: no shell inside the Oracle instant client container can safely receive a password via argv or environment for `sqlplus`, so rdsclient lets `sqlplus` itself prompt for the password on the attached terminal, regardless of `-a`. With `-a secret`, rdsclient retrieves the secret from Secrets Manager but does not display or forward it automatically — look it up separately (e.g. `aws secretsmanager get-secret-value`) and paste it in when `sqlplus` prompts.
+SSL is on by default. `-s false` stops requiring it for psql and mysql, which then apply their own defaults, and passes `-N o` to sqlcmd.
+
+**Oracle**: `sqlplus` prompts for the password itself, as `-u` or else the master user. `-a` and `-s` have no effect, and `-c` is rejected.
 
 ## Usage
 
 ```
-rdsclient.sh [OPTIONS]
+Usage: rdsclient.sh [OPTIONS]
 
-Options:
+Optional:
   -t TAG=VALUE      Tag filter (can be specified multiple times for AND logic)
   -i INDEX|ID       Select database by 1-based list index or identifier
-  -e ENDPOINT_TYPE  Aurora/cluster endpoint: reader or writer
-  -a AUTH_TYPE      Authentication: iam, secret, or manual
-  -c SQL            Run SQL non-interactively and exit (not supported for Oracle)
+  -e ENDPOINT_TYPE  Aurora/cluster endpoint type (reader or writer)
+  -a AUTH_TYPE      Authentication type (iam, secret, or manual)
+  -c SQL            Run SQL non-interactively and exit (not for Oracle)
   -u DB_USER        Database user (sets auth to manual unless -a is also given)
-  -s SSL_MODE       Use SSL: true or false (default: true)
-  -h                Show help
+  -s SSL_MODE       Use SSL connection (true or false, default: true)
+  -h                Show this help message
 
 Environment Variables:
-  AWS_PROFILE, AWS_REGION, AWS_DEFAULT_REGION
-  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+  AWS_PROFILE              AWS profile
+  AWS_REGION               AWS region
+  AWS_DEFAULT_REGION       AWS region fallback if AWS_REGION not set
+  AWS_ACCESS_KEY_ID        AWS access key ID
+  AWS_SECRET_ACCESS_KEY    AWS secret access key
+  AWS_SESSION_TOKEN        AWS session token for temporary credentials
+
+Profile and region are resolved by the AWS CLI itself from the environment
+variables above or from ~/.aws/config; this tool passes no --profile or
+--region flags.
 
 Examples:
   rdsclient.sh
@@ -66,8 +77,6 @@ Examples:
   rdsclient.sh -u myuser -a manual
   rdsclient.sh -t Environment=dev -s false
 ```
-
-Profile and region come entirely from the AWS CLI's own resolution: `AWS_PROFILE`, `AWS_REGION`/`AWS_DEFAULT_REGION`, and `~/.aws/config`. Select a profile with `export AWS_PROFILE=...` before running rdsclient.
 
 **`-u` semantics**: passing `-u DB_USER` alone selects manual authentication (equivalent to `-u DB_USER -a manual`) unless `-a` is also given explicitly, in which case `-u` supplies the connecting username for that auth method too — e.g. `-u appuser -a iam` generates an IAM token for `appuser` rather than the database's master user.
 
@@ -106,9 +115,9 @@ Profile and region come entirely from the AWS CLI's own resolution: `AWS_PROFILE
 
 ## Non-interactive use
 
-`-i INDEX|ID` skips the picker. A number selects by the 1-based menu position; anything else is an exact match on the database identifier. An out-of-range index or unknown identifier is an error.
+`-i INDEX|ID` skips the picker. A number selects by the 1-based menu position. Otherwise the value is a database identifier (a letter, then letters, digits, or hyphens), matched exactly. An out-of-range index or unknown identifier is an error.
 
-`-c SQL` runs the statement without a TTY and exits: `psql -c`, `mysql -e`, or `sqlcmd -b -Q`. The SQL is passed as one argument. Oracle is rejected.
+`-c SQL` runs the statement without a TTY and exits: `psql -c`, `mysql -e`, or `sqlcmd -b -Q`. The SQL is passed as one argument.
 
 ```bash
 # Select by identifier
@@ -133,6 +142,8 @@ An Aurora cluster identifier matches its writer line first. Add `-e reader` to s
 - First `=` separates key from value
 - Values can contain `=`: `-t Config=key=value` → key: `Config`, value: `key=value`
 - Keys with `=` not supported (extremely rare in practice)
+- Keys and values cannot contain `$`, `` ` ``, `\`, `"`, or `'`
+- Surrounding whitespace is trimmed
 - Use quotes for spaces: `-t Name='Production DB'`
 - Tag matching is case-sensitive
 
@@ -144,12 +155,13 @@ An Aurora cluster identifier matches its writer line first. Add `-e reader` to s
 $ ./rdsclient.sh -t Environment=production -t Application=analytics
 Searching for databases with 2 tag filters...
 
-1. [Cluster] analytics-cluster (aurora-postgresql): analytics-cluster.cluster-abc.us-east-2.rds.amazonaws.com
-2. [Cluster] analytics-cluster (aurora-postgresql): analytics-cluster.cluster-ro-abc.us-east-2.rds.amazonaws.com
-3. [RDS] reports-db (postgres): reports-db.ghi789.us-east-2.rds.amazonaws.com
+1. [Cluster] analytics-cluster (aurora-postgresql): analytics-cluster.cluster-abc123.us-east-2.rds.amazonaws.com
+2. [Cluster] analytics-cluster (aurora-postgresql): analytics-cluster.cluster-ro-abc123.us-east-2.rds.amazonaws.com
 
-Select database (1-3): 1
+Select database (1-2): 1
+Found database: analytics-cluster (analytics-cluster.cluster-abc123.us-east-2.rds.amazonaws.com:5432/analytics)
 Auto-detecting authentication method...
+Generating IAM authentication token...
 Connecting to analytics-cluster as admin...
 ```
 

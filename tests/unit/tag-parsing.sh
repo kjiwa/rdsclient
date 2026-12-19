@@ -14,11 +14,13 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck source=../lib/extract.sh
 . "$SCRIPT_DIR/../lib/extract.sh"
 
-TMP_SCRIPT="$(mktemp)"
+TMP_SCRIPT="$(mktemp "${TMPDIR:-/tmp}/tag-parsing.XXXXXX")"
 cleanup() {
   rm -f "$TMP_SCRIPT"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 load_script_functions "$REPO_DIR/ec2client.sh" "$TMP_SCRIPT"
 # shellcheck source=/dev/null

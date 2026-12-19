@@ -9,9 +9,13 @@
 
 DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE:-$0}")" && pwd)"
 REPO_DIR="$(cd "$DEMO_DIR/.." && pwd)"
-DEMO_BIN="$(mktemp -d)"
+DEMO_BIN="$(mktemp -d "${TMPDIR:-/tmp}/rdsclient-demo.XXXXXX")"
 
-cp "$REPO_DIR/tests/stubs/aws" "$DEMO_BIN/aws"
+cat >"$DEMO_BIN/aws" <<EOF
+#!/bin/sh
+exec "$REPO_DIR/tests/stubs/aws" "\$@"
+EOF
+
 cp "$DEMO_DIR/docker-stub" "$DEMO_BIN/docker"
 
 cat >"$DEMO_BIN/rdsclient" <<EOF
