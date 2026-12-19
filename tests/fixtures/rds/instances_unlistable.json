@@ -1,0 +1,24 @@
+{
+  "DBInstances": [
+    {
+      "DBInstanceIdentifier": "creating-postgres",
+      "Engine": "postgres",
+      "DBClusterIdentifier": null,
+      "MasterUsername": "postgres"
+    },
+    {
+      "DBInstanceIdentifier": "warehouse-db2",
+      "Engine": "db2-se",
+      "Endpoint": {"Address": "warehouse-db2.abc123.us-east-2.rds.amazonaws.com", "Port": 50000},
+      "DBClusterIdentifier": null,
+      "MasterUsername": "admin"
+    },
+    {
+      "DBInstanceIdentifier": "ready-mariadb",
+      "Engine": "mariadb",
+      "Endpoint": {"Address": "ready-mariadb.abc123.us-east-2.rds.amazonaws.com", "Port": 3306},
+      "DBClusterIdentifier": null,
+      "MasterUsername": "admin"
+    }
+  ]
+}

@@ -19,7 +19,7 @@ ARNs, and anything else you don't want public.
 
 **OS and shell** (e.g. macOS 15 / zsh, Ubuntu 24.04 / dash)
 
-**Docker version** (`docker --version`)
+**Docker and jq versions** (`docker --version`, `jq --version`)
 
 **AWS CLI source** (local install or awsenv wrappers)
 

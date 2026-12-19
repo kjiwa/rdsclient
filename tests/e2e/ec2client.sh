@@ -13,12 +13,14 @@ STUBS_DIR="$SCRIPT_DIR/../stubs"
 # shellcheck source=../lib/harness.sh
 . "$SCRIPT_DIR/../lib/harness.sh"
 
-WORK_DIR="$(mktemp -d)"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/e2e-ec2client.XXXXXX")"
 STUB_LOG="$WORK_DIR/stub.log"
 cleanup() {
   rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 export PATH="$STUBS_DIR:$PATH"
 export STUB_LOG
@@ -27,11 +29,11 @@ count_calls() {
   grep -c "^=== $1 ===\$" "$STUB_LOG" 2>/dev/null || true
 }
 
-# --- single match, SSH: exactly 1 aws call, no eval, ip/user forwarded ---
+# --- single match, SSH: exactly 1 aws call, ip/user forwarded ---
 
 : >"$STUB_LOG"
 set +e
-env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.tsv" \
+env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
   "$REPO_DIR/ec2client.sh" -c ssh >"$WORK_DIR/ssh_out.log" 2>&1
 ssh_status=$?
 set -e
@@ -40,13 +42,46 @@ assert_eq "ec2client -c ssh: exactly 1 aws call" "1" "$(count_calls aws)"
 
 ssh_section=$(awk '/^=== ssh ===$/{p=1} p' "$STUB_LOG")
 assert_contains "ec2client -c ssh: ssh argv targets the instance IP" "$ssh_section" "ec2-user@198.51.100.5"
-assert_contains "ec2client -c ssh: agent forwarding requested" "$ssh_section" "-A"
+assert_not_contains "ec2client -c ssh: no agent forwarding by default" "$ssh_section" "-A"
 
-# --- single match, SSM: exactly 1 aws call for the query (session start not logged as aws) ---
+# --- -A forwards the SSH agent ---
+
+: >"$STUB_LOG"
+run_capture env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
+  "$REPO_DIR/ec2client.sh" -c ssh -A
+assert_true "ec2client -c ssh -A: exits successfully" "$RUN_STATUS"
+assert_contains "ec2client -c ssh -A: agent forwarding requested" "$(cat "$STUB_LOG")" "=== ssh ===
+-A
+ec2-user@198.51.100.5"
+
+run_capture "$REPO_DIR/ec2client.sh" -A </dev/null
+assert_false "ec2client -A without -c ssh: rejected" "$RUN_STATUS"
+assert_contains "ec2client -A without -c ssh: error message" "$RUN_STDOUT" "-A applies only to -c ssh"
+
+# --- key paths and users only travel as argv ---
+
+key_file="$WORK_DIR/my \"prod\" key's.pem"
+: >"$key_file"
+: >"$STUB_LOG"
+run_capture env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
+  "$REPO_DIR/ec2client.sh" -c ssh -k "$key_file"
+assert_true "ec2client -k with spaces and quotes: accepted" "$RUN_STATUS"
+assert_contains "ec2client -k with spaces and quotes: one argument" "$(cat "$STUB_LOG")" "-i
+$key_file
+ec2-user@198.51.100.5"
+
+run_capture "$REPO_DIR/ec2client.sh" -c ssh -u -oProxyCommand=id
+assert_false "ec2client -u with a leading '-': rejected" "$RUN_STATUS"
+assert_contains "ec2client -u with a leading '-': error message" "$RUN_STDOUT" "cannot start with '-'"
+
+run_capture "$REPO_DIR/ec2client.sh" -c ssh -u ""
+assert_false "ec2client -u '': rejected" "$RUN_STATUS"
+
+# --- single match, SSM: describe-instances, then start-session ---
 
 : >"$STUB_LOG"
 set +e
-env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.tsv" \
+env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
   "$REPO_DIR/ec2client.sh" -c ssm >"$WORK_DIR/ssm_out.log" 2>&1
 ssm_status=$?
 set -e
@@ -58,7 +93,7 @@ assert_eq "ec2client -c ssm: exactly 2 aws calls (describe-instances + ssm start
 run_remote() {
   : >"$STUB_LOG"
   set +e
-  env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.tsv" "$@" \
+  env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" "$@" \
     "$REPO_DIR/ec2client.sh" -c ssm -s "uptime" >"$WORK_DIR/remote_out.log" 2>"$WORK_DIR/remote_err.log" </dev/null
   RUN_STATUS=$?
   set -e
@@ -91,17 +126,18 @@ assert_contains "ec2client -s: timed-out command message" "$(cat "$WORK_DIR/remo
 # --- command mode does not need session-manager-plugin ---
 
 mkdir "$WORK_DIR/bin_noplugin"
-ln -s "$STUBS_DIR/aws" "$WORK_DIR/bin_noplugin/aws"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$STUBS_DIR/aws" >"$WORK_DIR/bin_noplugin/aws"
+chmod +x "$WORK_DIR/bin_noplugin/aws"
 ln -s "$(command -v jq)" "$WORK_DIR/bin_noplugin/jq"
 ln -s "$(command -v sh)" "$WORK_DIR/bin_noplugin/sh"
 for _tool in cat grep sed awk sort cut head tr; do
   ln -s "$(command -v "$_tool")" "$WORK_DIR/bin_noplugin/$_tool"
 done
-run_capture env PATH="$WORK_DIR/bin_noplugin" FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.tsv" \
+run_capture env PATH="$WORK_DIR/bin_noplugin" FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
   "$REPO_DIR/ec2client.sh" -c ssm -s "uptime" </dev/null
 assert_true "ec2client -s (non-terminal): session-manager-plugin not required" "$RUN_STATUS"
 
-run_capture env PATH="$WORK_DIR/bin_noplugin" FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.tsv" \
+run_capture env PATH="$WORK_DIR/bin_noplugin" FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
   "$REPO_DIR/ec2client.sh" -c ssm </dev/null
 assert_false "ec2client interactive ssm: session-manager-plugin required" "$RUN_STATUS"
 assert_contains "ec2client interactive ssm: plugin error" "$RUN_STDOUT" "session-manager-plugin"
@@ -116,7 +152,7 @@ assert_contains "ec2client -s with -c ssh: error message" "$RUN_STDOUT" "-s appl
 
 : >"$STUB_LOG"
 set +e
-env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.tsv" \
+env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
   "$REPO_DIR/ec2client.sh" -t "Name=Web Server" -c ssm >"$WORK_DIR/space_out.log" 2>&1
 space_status=$?
 set -e
@@ -133,25 +169,18 @@ set -e
 assert_false "ec2client: comma in tag value is rejected" "$comma_status"
 assert_contains "ec2client: comma rejection error message" "$(cat "$WORK_DIR/comma_out.log")" "','"
 
-# --- None fields are normalized: single instance with no name/ip ---
+# --- instance with no tags and no public IP ---
 
-: >"$STUB_LOG"
-printf 'i-0noname00000000000\tNone\tNone\n' >"$WORK_DIR/instance_none.tsv"
-set +e
-env FIXTURE_EC2_INSTANCES="$WORK_DIR/instance_none.tsv" \
-  "$REPO_DIR/ec2client.sh" -c ssh >"$WORK_DIR/none_out.log" 2>&1
-none_status=$?
-set -e
-assert_false "ec2client: instance without a public IP fails cleanly over SSH" "$none_status"
-none_out=$(cat "$WORK_DIR/none_out.log")
-assert_not_contains "ec2client: no literal 'None' leaks into user-facing output" "$none_out" "None"
-assert_contains "ec2client: reports missing public IP" "$none_out" "does not have a public IP"
+run_capture env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_bare.json" \
+  "$REPO_DIR/ec2client.sh" -c ssh
+assert_false "ec2client: instance without a public IP fails cleanly over SSH" "$RUN_STATUS"
+assert_contains "ec2client: reports missing public IP" "$RUN_STDOUT" "does not have a public IP"
 
-# --- -i selection on a multi-match list (LC_ALL=C sorts: i-0fedcba..., Web Server, api-server-01) ---
+# --- -i selection on a multi-match list (sorted: unnamed, Web Server, api-server-01) ---
 
 select_instance_run() {
   : >"$STUB_LOG"
-  run_capture env LC_ALL=C FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instances_mixed.tsv" \
+  run_capture env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instances_mixed.json" \
     "$REPO_DIR/ec2client.sh" -c ssm -i "$1" </dev/null
 }
 
@@ -207,5 +236,30 @@ set +e
 extra_status=$?
 set -e
 assert_false "ec2client: unexpected positional argument is rejected" "$extra_status"
+
+# --- the echoed ssh line can be pasted into a shell ---
+
+: >"$STUB_LOG"
+run_capture env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
+  "$REPO_DIR/ec2client.sh" -c ssh -k "$key_file" -u 'a;b'
+ran=$(cat "$STUB_LOG")
+ran=${ran#*=== ssh ===}
+line=$(printf '%s\n' "$RUN_STDOUT" | grep '^ssh ')
+: >"$STUB_LOG"
+run_capture sh -c "$line"
+assert_eq "ec2client -c ssh: pasted line reproduces the ssh argv" "=== ssh ===$ran" "$(cat "$STUB_LOG")"
+
+run_capture env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
+  "$REPO_DIR/ec2client.sh" -c ssh
+assert_contains "ec2client -c ssh: safe words are unquoted" "$RUN_STDOUT" "
+ssh ec2-user@198.51.100.5"
+
+# --- wildcards in a tag value are matched literally ---
+
+: >"$STUB_LOG"
+run_capture env FIXTURE_EC2_INSTANCES="$FIXTURES_DIR/instance_single.json" \
+  "$REPO_DIR/ec2client.sh" -t 'Name=web*?' -c ssm
+assert_contains "ec2client -t: wildcards are escaped in --filters" "$(cat "$STUB_LOG")" 'Name=tag:Name,Values=web\*\?'
+assert_contains "ec2client -t: displayed value is unescaped" "$RUN_STDOUT" "with Name=web*?"
 
 test_summary

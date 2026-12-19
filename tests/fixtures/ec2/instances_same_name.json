@@ -1,0 +1,40 @@
+{
+  "Reservations": [
+    {
+      "Instances": [
+        {
+          "InstanceId": "i-0bbbbbbbbbbbbbbbb",
+          "Tags": [
+            {
+              "Key": "Environment",
+              "Value": "prod"
+            },
+            {
+              "Key": "Name",
+              "Value": "web"
+            }
+          ],
+          "PublicIpAddress": "198.51.100.2"
+        }
+      ]
+    },
+    {
+      "Instances": [
+        {
+          "InstanceId": "i-0aaaaaaaaaaaaaaaa",
+          "Tags": [
+            {
+              "Key": "Environment",
+              "Value": "prod"
+            },
+            {
+              "Key": "Name",
+              "Value": "web"
+            }
+          ],
+          "PublicIpAddress": "198.51.100.1"
+        }
+      ]
+    }
+  ]
+}

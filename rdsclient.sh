@@ -24,17 +24,87 @@
 
 set -eu
 
+# --- BEGIN SHARED: field_separator ---
+# Tab is IFS whitespace, so `read` drops an empty tab-separated field.
+FIELD_SEPARATOR=$(printf '\037')
+# shellcheck disable=SC2034
+readonly FIELD_SEPARATOR
+# --- END SHARED: field_separator ---
+
+readonly POSTGRES_IMAGE="postgres:alpine"
+readonly MYSQL_IMAGE="mysql:latest"
+readonly ORACLE_IMAGE="container-registry.oracle.com/database/instantclient:latest"
+readonly SQLSERVER_IMAGE="mcr.microsoft.com/mssql-tools18/mssql-tools"
+
+# Fields: id, engine, endpoint, kind, port, database, master user, IAM enabled,
+# secret ARN, client.
+# shellcheck disable=SC2016
+readonly DATABASE_ROWS_JQ='
+  def clients: {
+    "postgres": "psql", "aurora-postgresql": "psql",
+    "mysql": "mysql", "aurora-mysql": "mysql", "mariadb": "mysql",
+    "oracle-ee": "sqlplus", "oracle-ee-cdb": "sqlplus",
+    "oracle-se2": "sqlplus", "oracle-se2-cdb": "sqlplus",
+    "sqlserver-ee": "sqlcmd", "sqlserver-se": "sqlcmd",
+    "sqlserver-ex": "sqlcmd", "sqlserver-web": "sqlcmd"
+  };
+  def tagged:
+    [.TagList[]? | {Key, Value}] as $have
+    | all($tags[]; . as $tag | any($have[]; . == $tag));
+  def row($id; $endpoint; $kind; $port; $database):
+    select(($endpoint // "") != "" and clients[.Engine] != null)
+    | [$id, .Engine, $endpoint, $kind, ($port // "" | tostring),
+       ($database // ""), (.MasterUsername // ""),
+       (if .IAMDatabaseAuthenticationEnabled then "true" else "false" end),
+       (.MasterUserSecret.SecretArn // ""), clients[.Engine]]
+    | join($separator);
+  def cluster_row($endpoint):
+    row(.DBClusterIdentifier; $endpoint; "cluster"; .Port; .DatabaseName);
+  (.DBInstances // [] | sort_by(.DBInstanceIdentifier)[]
+    | select((.DBClusterIdentifier // "") == "" and tagged)
+    | row(.DBInstanceIdentifier; .Endpoint.Address; "rds"; .Endpoint.Port; .DBName)),
+  (.DBClusters // [] | sort_by(.DBClusterIdentifier)[]
+    | select(tagged)
+    | (select($endpoint_type != "reader") | cluster_row(.Endpoint)),
+      (select($endpoint_type != "writer") | cluster_row(.ReaderEndpoint)))'
+
+# Set by parse_options.
 ENDPOINT_TYPE=""
 AUTH_TYPE=""
 TAG_KEYS=""
 TAG_VALUES=""
 TAG_COUNT=0
+PARSED_KEY=""
+PARSED_VALUE=""
 DB_USER=""
-DB_PASSWORD=""
-CONTAINER_NAME=""
 SSL_MODE="true"
 SELECTOR=""
 SQL_COMMAND=""
+
+# Set by get_tag_at_index.
+TAG_KEY_AT_INDEX=""
+TAG_VALUE_AT_INDEX=""
+
+# Set by query_databases.
+DATABASE_LIST=""
+
+# Set by load_selected_database.
+DB_IDENTIFIER=""
+ENDPOINT=""
+PORT=""
+DB_NAME=""
+MASTER_USER=""
+IAM_ENABLED=""
+SECRET_ARN=""
+CLIENT=""
+
+# Set by authenticate.
+ECHO_DISABLED=0
+FINAL_USER=""
+FINAL_PASSWORD=""
+
+# Set by connect_database.
+CONTAINER_NAME=""
 
 usage() {
   _usage_exit_code="${1:-1}"
@@ -47,7 +117,7 @@ Optional:
   -i INDEX|ID       Select database by 1-based list index or identifier
   -e ENDPOINT_TYPE  Aurora/cluster endpoint type (reader or writer)
   -a AUTH_TYPE      Authentication type (iam, secret, or manual)
-  -c SQL            Run SQL non-interactively and exit (not supported for Oracle)
+  -c SQL            Run SQL non-interactively and exit (not for Oracle)
   -u DB_USER        Database user (sets auth to manual unless -a is also given)
   -s SSL_MODE       Use SSL connection (true or false, default: true)
   -h                Show this help message
@@ -85,6 +155,9 @@ error_exit() {
 # --- END SHARED: error_exit ---
 
 cleanup() {
+  if [ "$ECHO_DISABLED" -eq 1 ]; then
+    stty echo 2>/dev/null || true
+  fi
   if [ -n "$CONTAINER_NAME" ]; then
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
@@ -98,13 +171,14 @@ trim_whitespace() {
 
 read_password() {
   printf "Enter database password: " >&2
+  ECHO_DISABLED=1
   stty -echo 2>/dev/null || true
-  read -r _read_pwd_input </dev/tty
+  IFS= read -r FINAL_PASSWORD </dev/tty
   stty echo 2>/dev/null || true
+  ECHO_DISABLED=0
   printf "\n" >&2
 
-  [ -z "$_read_pwd_input" ] && error_exit "Password cannot be empty"
-  DB_PASSWORD="$_read_pwd_input"
+  [ -n "$FINAL_PASSWORD" ] || error_exit "Password cannot be empty"
 }
 
 # --- BEGIN SHARED: parse_tag_argument ---
@@ -207,12 +281,6 @@ parse_options() {
   return 0
 }
 
-apply_user_auth_default() {
-  if [ -n "$DB_USER" ] && [ -z "$AUTH_TYPE" ]; then
-    AUTH_TYPE="manual"
-  fi
-}
-
 validate_endpoint_type() {
   [ -n "$ENDPOINT_TYPE" ] || return 0
   case "$ENDPOINT_TYPE" in
@@ -236,14 +304,14 @@ validate_ssl_mode() {
   esac
 }
 
-validate_selector() {
+validate_database_selector() {
   [ -n "$SELECTOR" ] || return 0
   printf "%s" "$SELECTOR" | grep -Eq '^([0-9]+|[A-Za-z][A-Za-z0-9-]*)$' ||
     error_exit "Selector must be a list index or a database identifier: $SELECTOR"
 }
 
 validate_parameters() {
-  validate_selector
+  validate_database_selector
   validate_endpoint_type
   validate_auth_type
   validate_ssl_mode
@@ -255,46 +323,16 @@ check_dependencies() {
   done
 }
 
-build_jq_tag_selector() {
-  _jq_key="$1"
-  _jq_val="$2"
-  printf 'select(.TagList[]? | select(.Key == "%s" and .Value == "%s"))' "$_jq_key" "$_jq_val"
+build_tags_json() {
+  jq -nc --arg keys "$TAG_KEYS" --arg values "$TAG_VALUES" \
+    '($values | split("\n")) as $v | [$keys | split("\n") | to_entries[] | {Key: .value, Value: $v[.key]}]'
 }
 
-build_rds_tag_filter() {
-  if [ "$TAG_COUNT" -eq 0 ]; then
-    printf ""
-    return
-  fi
-
-  _filter=""
-  _filter_i=1
-  while [ "$_filter_i" -le "$TAG_COUNT" ]; do
-    get_tag_at_index "$_filter_i"
-    _filter_sel=$(build_jq_tag_selector "$TAG_KEY_AT_INDEX" "$TAG_VALUE_AT_INDEX")
-
-    if [ -n "$_filter" ]; then
-      _filter="$_filter | "
-    fi
-    _filter="$_filter$_filter_sel"
-
-    _filter_i=$((_filter_i + 1))
-  done
-
-  printf "%s" "$_filter"
-}
-
-filter_by_tags() {
-  _fbt_json="$1"
-  _fbt_resource="$2"
-
-  _fbt_filter=$(build_rds_tag_filter)
-
-  if [ -z "$_fbt_filter" ]; then
-    printf "%s" "$_fbt_json" | jq ".$_fbt_resource | sort_by(.DBInstanceIdentifier // .DBClusterIdentifier)"
-  else
-    printf "%s" "$_fbt_json" | jq ".$_fbt_resource | [.[] | $_fbt_filter] | sort_by(.DBInstanceIdentifier // .DBClusterIdentifier)"
-  fi
+# Reads describe-db-instances and describe-db-clusters responses on stdin.
+list_database_rows() {
+  _rows_tags=$(build_tags_json)
+  jq -r --argjson tags "$_rows_tags" --arg endpoint_type "$ENDPOINT_TYPE" \
+    --arg separator "$FIELD_SEPARATOR" "$DATABASE_ROWS_JQ"
 }
 
 build_tag_display_message() {
@@ -321,66 +359,10 @@ query_databases() {
   _query_clust_json=$(AWSENV_TTY=never aws rds describe-db-clusters --output json) ||
     error_exit "Failed to query RDS clusters"
 
-  _query_filt_inst=$(filter_by_tags "$_query_inst_json" "DBInstances")
-  _query_filt_clust=$(filter_by_tags "$_query_clust_json" "DBClusters")
+  DATABASE_LIST=$(printf "%s\n%s\n" "$_query_inst_json" "$_query_clust_json" | list_database_rows) ||
+    error_exit "Failed to list databases"
 
-  DATABASE_LIST=$(
-    get_standalone_instances "$_query_filt_inst"
-    get_cluster_endpoints "$_query_filt_clust" "$ENDPOINT_TYPE"
-  )
-
-  [ -z "$DATABASE_LIST" ] && error_exit "No databases found"
-
-  return 0
-}
-
-get_standalone_instances() {
-  _standalone_json="$1"
-
-  printf "%s" "$_standalone_json" | jq -r '
-    .[] | select(.DBClusterIdentifier == null or .DBClusterIdentifier == "") |
-    [
-      .DBInstanceIdentifier,
-      .Engine,
-      .Endpoint.Address,
-      "rds",
-      (.Endpoint.Port | tostring),
-      (.DBName // "-"),
-      (.MasterUsername // "-"),
-      (if .IAMDatabaseAuthenticationEnabled then "true" else "false" end),
-      (.MasterUserSecret.SecretArn // "-")
-    ] | @tsv'
-}
-
-get_cluster_endpoints() {
-  _cluster_json="$1"
-  _cluster_ep_type="$2"
-
-  # Only Aurora and Multi-AZ DB clusters go through this code path;
-  # docdb/neptune clusters (also returned by describe-db-clusters) are
-  # filtered out here since they use unrelated client tooling.
-  printf "%s" "$_cluster_json" | jq -r --arg endpoint_type "$_cluster_ep_type" '
-    .[] | select(.Engine | IN("aurora-postgresql", "aurora-mysql", "mysql", "postgres")) |
-    . as $c |
-    (
-      (if ($endpoint_type == "" or $endpoint_type == "writer") then
-        [[
-          $c.DBClusterIdentifier, $c.Engine, $c.Endpoint, "cluster",
-          ($c.Port | tostring), ($c.DatabaseName // "-"), ($c.MasterUsername // "-"),
-          (if $c.IAMDatabaseAuthenticationEnabled then "true" else "false" end),
-          ($c.MasterUserSecret.SecretArn // "-")
-        ]]
-      else [] end)
-      +
-      (if ($c.ReaderEndpoint != null) and ($endpoint_type == "" or $endpoint_type == "reader") then
-        [[
-          $c.DBClusterIdentifier, $c.Engine, $c.ReaderEndpoint, "cluster",
-          ($c.Port | tostring), ($c.DatabaseName // "-"), ($c.MasterUsername // "-"),
-          (if $c.IAMDatabaseAuthenticationEnabled then "true" else "false" end),
-          ($c.MasterUserSecret.SecretArn // "-")
-        ]]
-      else [] end)
-    )[] | @tsv'
+  [ -n "$DATABASE_LIST" ] || error_exit "No databases found"
 }
 
 # --- BEGIN SHARED: count_lines ---
@@ -398,16 +380,15 @@ count_lines() {
 display_databases() {
   printf "\n" >&2
   _disp_db_i=1
-  printf "%s\n" "$DATABASE_LIST" | while IFS="$(printf '\t')" read -r _disp_id _disp_engine _disp_endpoint _disp_type _disp_rest; do
-    if [ -n "$_disp_id" ]; then
-      if [ "$_disp_type" = "cluster" ]; then
-        printf "%d. [Cluster] %s (%s): %s\n" "$_disp_db_i" "$_disp_id" "$_disp_engine" "$_disp_endpoint" >&2
-      else
-        printf "%d. [RDS] %s (%s): %s\n" "$_disp_db_i" "$_disp_id" "$_disp_engine" "$_disp_endpoint" >&2
-      fi
-      _disp_db_i=$((_disp_db_i + 1))
-    fi
-  done
+  while IFS="$FIELD_SEPARATOR" read -r _disp_id _disp_engine _disp_endpoint _disp_kind _disp_rest; do
+    [ -n "$_disp_id" ] || continue
+    _disp_label="RDS"
+    [ "$_disp_kind" != "cluster" ] || _disp_label="Cluster"
+    printf "%d. [%s] %s (%s): %s\n" "$_disp_db_i" "$_disp_label" "$_disp_id" "$_disp_engine" "$_disp_endpoint" >&2
+    _disp_db_i=$((_disp_db_i + 1))
+  done <<EOF
+$DATABASE_LIST
+EOF
   printf "\n" >&2
 }
 
@@ -461,11 +442,18 @@ resolve_selection() {
 }
 # --- END SHARED: resolve_selection ---
 
+load_selected_database() {
+  IFS="$FIELD_SEPARATOR" read -r DB_IDENTIFIER _load_engine ENDPOINT _load_kind \
+    PORT DB_NAME MASTER_USER IAM_ENABLED SECRET_ARN CLIENT <<EOF
+$1
+EOF
+}
+
 select_database() {
   _select_db_count=$(count_lines "$DATABASE_LIST")
 
   if [ -n "$SELECTOR" ]; then
-    _select_db_ids=$(printf "%s\n" "$DATABASE_LIST" | cut -f1)
+    _select_db_ids=$(printf "%s\n" "$DATABASE_LIST" | cut -d "$FIELD_SEPARATOR" -f1)
     _select_db_choice=$(resolve_selection "$_select_db_ids" "$_select_db_count" "$SELECTOR" "database")
   elif [ "$_select_db_count" -eq 1 ]; then
     printf "Connecting to database...\n" >&2
@@ -475,68 +463,50 @@ select_database() {
     _select_db_choice=$(read_user_selection "$_select_db_count" "database")
   fi
 
-  SELECTED_LINE=$(printf "%s" "$DATABASE_LIST" | sed -n "${_select_db_choice}p")
-  DB_IDENTIFIER=$(printf "%s" "$SELECTED_LINE" | cut -f1)
-  ENGINE=$(printf "%s" "$SELECTED_LINE" | cut -f2)
-  ENDPOINT=$(printf "%s" "$SELECTED_LINE" | cut -f3)
+  _select_db_row=$(printf "%s\n" "$DATABASE_LIST" | sed -n "${_select_db_choice}p")
+  load_selected_database "$_select_db_row"
 }
 
-normalize_placeholder() {
-  [ "$1" = "-" ] && return 0
-  printf "%s" "$1"
-}
+report_selected_database() {
+  [ -n "$PORT" ] || error_exit "Failed to retrieve database port"
 
-get_database_details() {
-  PORT=$(printf "%s" "$SELECTED_LINE" | cut -f5)
-  DB_NAME=$(normalize_placeholder "$(printf "%s" "$SELECTED_LINE" | cut -f6)")
-  MASTER_USER=$(normalize_placeholder "$(printf "%s" "$SELECTED_LINE" | cut -f7)")
-  IAM_ENABLED=$(printf "%s" "$SELECTED_LINE" | cut -f8)
-  SECRET_ARN=$(normalize_placeholder "$(printf "%s" "$SELECTED_LINE" | cut -f9)")
-
-  [ -z "$PORT" ] && error_exit "Failed to retrieve database port"
-
-  if [ -z "$MASTER_USER" ]; then
-    [ -z "$DB_USER" ] && error_exit "Failed to retrieve master username. Specify username with -u"
+  if [ -z "$MASTER_USER" ] && [ -z "$DB_USER" ]; then
+    error_exit "Failed to retrieve master username. Specify username with -u"
   fi
 
-  _details_display=""
-  [ -n "$DB_NAME" ] && _details_display="/$DB_NAME"
-  printf "Found database: %s (%s:%s%s)\n" "$DB_IDENTIFIER" "$ENDPOINT" "$PORT" "$_details_display" >&2
+  _report_db_name=""
+  [ -z "$DB_NAME" ] || _report_db_name="/$DB_NAME"
+  printf "Found database: %s (%s:%s%s)\n" "$DB_IDENTIFIER" "$ENDPOINT" "$PORT" "$_report_db_name" >&2
 }
 
-determine_client() {
-  case "$ENGINE" in
-  postgres | aurora-postgresql)
-    DOCKER_IMAGE="postgres:alpine"
-    PASSWORD_ENV="PGPASSWORD"
-    CLIENT="psql"
-    ;;
-  mysql | aurora-mysql | mariadb)
-    DOCKER_IMAGE="mysql:latest"
-    PASSWORD_ENV="MYSQL_PWD"
-    CLIENT="mysql"
-    ;;
-  oracle-ee | oracle-ee-cdb | oracle-se2 | oracle-se2-cdb)
-    DOCKER_IMAGE="container-registry.oracle.com/database/instantclient:latest"
-    PASSWORD_ENV=""
-    CLIENT="sqlplus"
-    [ -z "$SQL_COMMAND" ] || error_exit "-c is not supported for Oracle (sqlplus prompts for the password)"
-    ;;
-  sqlserver-ee | sqlserver-se | sqlserver-ex | sqlserver-web)
-    DOCKER_IMAGE="mcr.microsoft.com/mssql-tools18/mssql-tools"
-    PASSWORD_ENV="SQLCMDPASSWORD"
-    CLIENT="sqlcmd"
-    ;;
-  *)
-    error_exit "Unsupported database engine: $ENGINE"
-    ;;
-  esac
+validate_client_options() {
+  [ "$CLIENT" != "sqlplus" ] || [ -z "$SQL_COMMAND" ] ||
+    error_exit "-c is not supported for Oracle (sqlplus prompts for the password)"
+}
+
+# sqlplus prompts for the password itself, so it takes no authentication type.
+resolve_auth_type() {
+  [ "$CLIENT" != "sqlplus" ] || return 0
+  [ -z "$AUTH_TYPE" ] || return 0
+
+  if [ -n "$DB_USER" ]; then
+    AUTH_TYPE="manual"
+    return 0
+  fi
+
+  printf "Auto-detecting authentication method...\n" >&2
+  if [ "$IAM_ENABLED" = "true" ]; then
+    AUTH_TYPE="iam"
+  elif [ -n "$SECRET_ARN" ]; then
+    AUTH_TYPE="secret"
+  else
+    AUTH_TYPE="manual"
+  fi
 }
 
 authenticate_manual() {
-  read_password
   FINAL_USER="${DB_USER:-$MASTER_USER}"
-  FINAL_PASSWORD="$DB_PASSWORD"
+  read_password
 }
 
 authenticate_iam() {
@@ -573,25 +543,16 @@ authenticate_secret() {
   return 0
 }
 
-authenticate_auto() {
-  printf "Auto-detecting authentication method...\n" >&2
-  if [ "$IAM_ENABLED" = "true" ]; then
-    AUTH_TYPE="iam"
-  elif [ -n "$SECRET_ARN" ]; then
-    AUTH_TYPE="secret"
-  else
-    AUTH_TYPE="manual"
+authenticate() {
+  if [ "$CLIENT" = "sqlplus" ]; then
+    FINAL_USER="${DB_USER:-$MASTER_USER}"
+    return 0
   fi
 
-  authenticate
-}
-
-authenticate() {
   case "$AUTH_TYPE" in
   manual) authenticate_manual ;;
   iam) authenticate_iam ;;
   secret) authenticate_secret ;;
-  *) authenticate_auto ;;
   esac
 }
 
@@ -604,19 +565,18 @@ run_client() {
 }
 
 connect_to_postgresql() {
-  _pg_db_name="${DB_NAME:-postgres}"
-  _pg_url="postgresql://$FINAL_USER@$ENDPOINT:$PORT/$_pg_db_name"
-  [ "$SSL_MODE" = "true" ] && _pg_url="$_pg_url?sslmode=require"
+  export PGPASSWORD="$FINAL_PASSWORD"
+  set -- psql -h "$ENDPOINT" -p "$PORT" -U "$FINAL_USER" -d "${DB_NAME:-postgres}"
+  [ -z "$SQL_COMMAND" ] || set -- "$@" -c "$SQL_COMMAND"
 
-  set -- psql
-  if [ -n "$SQL_COMMAND" ]; then
-    set -- "$@" -c "$SQL_COMMAND"
-  fi
+  set -- "$POSTGRES_IMAGE" "$@"
+  [ "$SSL_MODE" = "false" ] || set -- -e PGSSLMODE=require "$@"
 
-  run_client -e "$PASSWORD_ENV" "$DOCKER_IMAGE" "$@" "$_pg_url"
+  run_client -e PGPASSWORD "$@"
 }
 
 connect_to_mysql() {
+  export MYSQL_PWD="$FINAL_PASSWORD"
   set -- mysql -h "$ENDPOINT" -P "$PORT" -u "$FINAL_USER"
   [ -n "$DB_NAME" ] && set -- "$@" -D "$DB_NAME"
   [ "$SSL_MODE" = "true" ] && set -- "$@" --ssl-mode=REQUIRED
@@ -624,7 +584,7 @@ connect_to_mysql() {
     set -- "$@" -e "$SQL_COMMAND"
   fi
 
-  run_client -e "$PASSWORD_ENV" "$DOCKER_IMAGE" "$@"
+  run_client -e MYSQL_PWD "$MYSQL_IMAGE" "$@"
 }
 
 connect_to_oracle() {
@@ -633,11 +593,12 @@ connect_to_oracle() {
   [ -z "$DB_NAME" ] && error_exit "Failed to retrieve Oracle service name (DatabaseName). Oracle requires it to connect"
 
   printf "sqlplus will prompt for the password interactively.\n" >&2
-  run_client "$DOCKER_IMAGE" \
+  run_client "$ORACLE_IMAGE" \
     sqlplus "$FINAL_USER@//$ENDPOINT:$PORT/$DB_NAME"
 }
 
 connect_to_sqlserver() {
+  export SQLCMDPASSWORD="$FINAL_PASSWORD"
   set -- sqlcmd -S "$ENDPOINT,$PORT" -U "$FINAL_USER"
   [ -n "$DB_NAME" ] && set -- "$@" -d "$DB_NAME"
 
@@ -654,17 +615,13 @@ connect_to_sqlserver() {
     set -- "$@" -b -Q "$SQL_COMMAND"
   fi
 
-  run_client -e "$PASSWORD_ENV" "$DOCKER_IMAGE" "$@"
+  run_client -e SQLCMDPASSWORD "$SQLSERVER_IMAGE" "$@"
 }
 
 connect_database() {
   printf "Connecting to %s as %s...\n" "$DB_IDENTIFIER" "$FINAL_USER" >&2
 
   CONTAINER_NAME="dbclient-$$-$(date +%s%N 2>/dev/null || date +%s)"
-
-  if [ -n "$PASSWORD_ENV" ]; then
-    export "$PASSWORD_ENV=$FINAL_PASSWORD"
-  fi
 
   case "$CLIENT" in
   psql) connect_to_postgresql ;;
@@ -675,15 +632,18 @@ connect_database() {
 }
 
 main() {
-  trap cleanup EXIT INT TERM HUP
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   parse_options "$@"
-  apply_user_auth_default
   validate_parameters
   check_dependencies
   query_databases
   select_database
-  get_database_details
-  determine_client
+  report_selected_database
+  validate_client_options
+  resolve_auth_type
   authenticate
   connect_database
 }

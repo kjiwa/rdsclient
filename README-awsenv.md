@@ -18,31 +18,39 @@ Install its wrapper scripts (`aws`, `aws_completer`, `session-manager-plugin`) t
 ## Usage
 
 ```
-awsenv.sh [OPTIONS] <command> [args...]
+Usage: awsenv.sh [OPTIONS] <command> [args...]
 
-Options:
-  -p PACKAGE        Additional package (repeatable)
-  -f FILE           File with packages (one per line)
-  -m MOUNT          Mount a directory or file as <local>:<docker>[:(ro|rw)] (repeatable)
-  -h                Help
+Optional:
+  -p PACKAGE        Additional package to install (repeatable)
+  -f FILE           File containing packages to install (one per line)
+  -m MOUNT          Mount path as <local_path>:<docker_dir>[:(ro|rw)]
+                    <local_path> may be a directory or a file
+                    Default is read-write (rw) if not specified
+                    Can be specified multiple times
+  -h                Show this help message
 
 Environment Variables:
-  AWSENV_TTY            Control TTY allocation (always|never|auto, default: auto)
+  AWSENV_TTY            TTY allocation (always|never|auto, default: auto)
   AWSENV_AWS_DIR_MODE   Control AWS directory mount (ro|rw|auto, default: auto)
+                        'auto' uses read-write for aws configure and sso
+                        commands and for SSO or role profiles
   AWSENV_PWD_MODE       Control current directory mount (rw|ro|off, default: rw)
 
 Examples:
   awsenv.sh aws s3 ls
   awsenv.sh -p vim ./my-script.sh
-  awsenv.sh -m $(pwd)/logs:/logs:ro -m /data:/data:rw ./process.sh
-  awsenv.sh aws configure sso
+  awsenv.sh -f packages.txt ./ec2client.sh -t Environment=prod
+  awsenv.sh -m $(pwd)/logs:/logs:ro -m /data:/mnt/data:rw ./process.sh
   AWSENV_TTY=never awsenv.sh aws ec2 describe-instances
+  awsenv.sh aws configure sso
+  awsenv.sh aws configure sso --use-device-code
+  AWSENV_AWS_DIR_MODE=rw awsenv.sh aws s3 ls
   AWSENV_PWD_MODE=off awsenv.sh aws --version
 ```
 
 ## Installation
 
-See [main README](README.md#install-awsenv-as-aws-cli) for wrapper script installation instructions.
+See the [main README](README.md#installation-details) for wrapper script installation.
 
 ## How It Works
 
@@ -52,7 +60,7 @@ See [main README](README.md#install-awsenv-as-aws-cli) for wrapper script instal
 - The build pulls the current base image and fails if session-manager-plugin is older than `SMP_MIN_VERSION` in `awsenv.sh`.
 - Superseded images remain until removed: `docker image ls awsenv-cli`, then `docker image rm`.
 
-**AWS Credentials**: Mounts `$HOME/.aws` to `/root/.aws` with automatic read-only/read-write mode detection, and forwards every environment variable whose name starts with `AWS_` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_PROFILE`, `AWS_PAGER`, `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE`, `AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE`, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, etc.) that is set and non-empty. Configuration and SSO commands automatically receive write access for credential caching.
+**AWS Credentials**: Mounts `$HOME/.aws` to `/root/.aws` with automatic read-only/read-write mode detection, and forwards every environment variable whose name starts with `AWS_` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_PROFILE`, `AWS_PAGER`, `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE`, `AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE`, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, etc.) that is set and non-empty. In `auto` mode, `aws configure` and `aws sso login`/`logout` commands, and `aws` commands using an SSO or role profile, receive write access for credential caching.
 
 **Note**: `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CA_BUNDLE`, and `AWS_WEB_IDENTITY_TOKEN_FILE` hold host filesystem paths. Forwarding the variable does not make the file available inside the container — mount the referenced path explicitly with `-m` (e.g. `-m $AWS_WEB_IDENTITY_TOKEN_FILE:$AWS_WEB_IDENTITY_TOKEN_FILE:ro`) if the command needs it.
 
@@ -60,21 +68,9 @@ See [main README](README.md#install-awsenv-as-aws-cli) for wrapper script instal
 
 **Command Resolution**: Built-in commands (`aws`, `aws_completer`, `session-manager-plugin`) use container versions. Other commands are located on host, symlinks resolved (up to 40 levels), and mounted into container.
 
-**Package Files**: One package per line. Lines starting with `#` and empty lines ignored.
+**Package Files**: One package per line. `#` at the start of a line or after whitespace begins a comment; blank lines are ignored.
 
-**Terminal Handling**: Automatically detects interactive terminals using `[ -t 0 ]` and allocates pseudo-TTY when stdin is a TTY. Passes terminal environment variables (TERM, COLUMNS, LINES, PAGER, LANG, LC_*) for proper display and interaction.
-
-Interactive mode enables:
-- AWS CLI pager (less/more)
-- Full terminal support for SSM sessions
-- Colors and formatted output
-
-Non-interactive mode provides:
-- Clean output for parsing
-- No pager interference
-- Suitable for automation
-
-Override automatic detection with `AWSENV_TTY` environment variable (always|never|auto). When using awsenv inside scripts for data processing, set `AWSENV_TTY=never` to prevent TTY allocation issues.
+**Terminal Handling**: Standard input is always attached. With `AWSENV_TTY=auto`, a pseudo-TTY is allocated only when stdin and stdout are both terminals, so captured and piped output stays clean and the AWS CLI pager stays off. Set `AWSENV_TTY=never` in scripts whose AWS output must not be paged even when run from a terminal. `TERM`, `COLORTERM`, `COLUMNS`, `LINES`, `PAGER`, `LANG`, and `LC_*` are forwarded.
 
 ## Examples
 
@@ -99,7 +95,7 @@ Override automatic detection with `AWSENV_TTY` environment variable (always|neve
 ./awsenv.sh aws sso login --profile my-sso-profile
 ```
 
-**macOS Docker Desktop note**: `aws configure sso` and `aws sso login` need `--network host` to receive the browser's OAuth callback. On Docker Desktop for macOS, host networking requires enabling the "Enable host networking" feature (Settings → Resources → Network) and is not available on all versions. If host networking isn't available, pass `--use-device-code` instead — it doesn't need a local callback port and works everywhere:
+Without `--use-device-code`, `aws configure sso` and `aws sso login` run with `--network host` to receive the browser's OAuth callback. Where Docker does not support host networking, pass `--use-device-code`, which needs no local callback port:
 
 ```bash
 ./awsenv.sh aws configure sso --use-device-code
@@ -188,47 +184,3 @@ rdsclient -t Application=api -t Environment=staging
 ```
 
 **Important**: rdsclient cannot be run inside awsenv (`./awsenv.sh ./rdsclient.sh`) as it creates Docker-in-Docker issues. Use wrapper script installation instead.
-
-## Using awsenv in Shell Scripts
-
-Scripts can call awsenv to run AWS commands without requiring local AWS CLI installation. For automation and data processing, use `AWSENV_TTY=never` to prevent terminal interference:
-
-```bash
-#!/bin/sh
-# Get instance data for processing
-instances=$(AWSENV_TTY=never awsenv aws ec2 describe-instances)
-echo "$instances" | jq '.Reservations[].Instances[] | select(.State.Name == "running")'
-
-# Process S3 buckets
-AWSENV_TTY=never awsenv aws s3api list-buckets | jq -r '.Buckets[].Name' | while read bucket; do
-  echo "Processing: $bucket"
-done
-```
-
-For scripts with multiple AWS calls, set the environment variable once:
-
-```bash
-#!/bin/sh
-export AWSENV_TTY=never
-
-instances=$(awsenv aws ec2 describe-instances)
-buckets=$(awsenv aws s3 ls)
-# All awsenv calls use non-interactive mode
-```
-
-### Why This Is Required
-
-awsenv automatically detects interactive terminals and allocates a pseudo-TTY for full terminal support (paging, colors). This behavior is necessary for a good interactive user experience.
-
-When a script is launched from an interactive shell, awsenv's TTY detection sees that stdin is connected to a terminal and allocates a pseudo-TTY inside the Docker container, even though the script requires clean, non-interactive output. This limitation is inherent to Docker's TTY allocation mechanism. Setting `AWSENV_TTY=never` explicitly forces non-interactive mode, preventing issues that break automation:
-
-  * **Hanging Scripts:** Disables the AWS CLI pager, which otherwise waits for user input.
-  * **Corrupted Output:** Ensures output is clean plain text, preventing ANSI escape codes from interfering with JSON/data parsers (like `jq`).
-  * **Automation Failure:** Guarantees commands behave predictably for capturing output and piping.
-
-### When to Use It
-
-  * Capturing command output: `output=$(awsenv aws ...)`
-  * Piping to processing tools: `awsenv aws ... | jq`
-  * Parsing JSON responses in scripts
-  * Cron jobs or CI/CD pipelines (any non-interactive automation)

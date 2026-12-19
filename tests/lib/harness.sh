@@ -33,56 +33,49 @@ fail() {
 }
 
 assert_eq() {
-  desc="$1"
-  expected="$2"
-  actual="$3"
-  if [ "$expected" = "$actual" ]; then
-    pass "$desc"
+  _assert_eq_desc="$1"
+  _assert_eq_expected="$2"
+  _assert_eq_actual="$3"
+  if [ "$_assert_eq_expected" = "$_assert_eq_actual" ]; then
+    pass "$_assert_eq_desc"
   else
-    fail "$desc" "expected [$expected] got [$actual]"
+    fail "$_assert_eq_desc" "expected [$_assert_eq_expected] got [$_assert_eq_actual]"
   fi
 }
 
 assert_contains() {
-  desc="$1"
-  haystack="$2"
-  needle="$3"
-  case "$haystack" in
-  *"$needle"*) pass "$desc" ;;
-  *) fail "$desc" "expected to find [$needle] in [$haystack]" ;;
+  _assert_contains_desc="$1"
+  _assert_contains_haystack="$2"
+  _assert_contains_needle="$3"
+  case "$_assert_contains_haystack" in
+  *"$_assert_contains_needle"*) pass "$_assert_contains_desc" ;;
+  *) fail "$_assert_contains_desc" "expected to find [$_assert_contains_needle] in [$_assert_contains_haystack]" ;;
   esac
 }
 
 assert_not_contains() {
-  desc="$1"
-  haystack="$2"
-  needle="$3"
-  case "$haystack" in
-  *"$needle"*) fail "$desc" "did not expect to find [$needle] in [$haystack]" ;;
-  *) pass "$desc" ;;
+  _assert_not_contains_desc="$1"
+  _assert_not_contains_haystack="$2"
+  _assert_not_contains_needle="$3"
+  case "$_assert_not_contains_haystack" in
+  *"$_assert_not_contains_needle"*) fail "$_assert_not_contains_desc" "did not expect to find [$_assert_not_contains_needle] in [$_assert_not_contains_haystack]" ;;
+  *) pass "$_assert_not_contains_desc" ;;
   esac
 }
 
-assert_status() {
-  desc="$1"
-  expected="$2"
-  actual="$3"
-  assert_eq "$desc" "$expected" "$actual"
-}
-
 assert_true() {
-  desc="$1"
-  status="$2"
-  assert_eq "$desc" "0" "$status"
+  _assert_true_desc="$1"
+  _assert_true_status="$2"
+  assert_eq "$_assert_true_desc" "0" "$_assert_true_status"
 }
 
 assert_false() {
-  desc="$1"
-  status="$2"
-  if [ "$status" -ne 0 ]; then
-    pass "$desc"
+  _assert_false_desc="$1"
+  _assert_false_status="$2"
+  if [ "$_assert_false_status" -ne 0 ]; then
+    pass "$_assert_false_desc"
   else
-    fail "$desc" "expected non-zero exit status, got 0"
+    fail "$_assert_false_desc" "expected non-zero exit status, got 0"
   fi
 }
 

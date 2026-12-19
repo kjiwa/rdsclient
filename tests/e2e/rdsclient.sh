@@ -16,12 +16,14 @@ STUBS_DIR="$SCRIPT_DIR/../stubs"
 # shellcheck source=../lib/extract.sh
 . "$SCRIPT_DIR/../lib/extract.sh"
 
-WORK_DIR="$(mktemp -d)"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/e2e-rdsclient.XXXXXX")"
 STUB_LOG="$WORK_DIR/stub.log"
 cleanup() {
   rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 export PATH="$STUBS_DIR:$PATH"
 export STUB_LOG
@@ -52,7 +54,7 @@ set -e
 assert_true "query_databases: subshell ran without error" "$query_status"
 assert_eq "query_databases: exactly 2 aws calls (describe-instances + describe-clusters)" "2" "$(count_calls aws)"
 
-# --- full run, single postgres instance, IAM auth: no extra describe call ---
+# --- full run, single postgres instance, IAM auth ---
 
 printf '{"DBClusters":[]}' >"$WORK_DIR/empty_clusters.json"
 
@@ -71,7 +73,9 @@ assert_eq "rdsclient -a iam: exactly 3 aws calls (2 describes + 1 auth token)" "
 docker_section=$(awk '/^=== docker ===$/{p=1} p' "$STUB_LOG")
 assert_contains "rdsclient -a iam: docker argv forwards PGPASSWORD via -e" "$docker_section" "PGPASSWORD"
 assert_not_contains "rdsclient -a iam: password never appears in docker argv" "$docker_section" "tok3n-with a space"
-assert_contains "rdsclient -a iam: postgres connect defaults DB name" "$docker_section" "/postgres?sslmode=require"
+assert_contains "rdsclient -a iam: postgres connect defaults DB name" "$docker_section" "-d
+postgres"
+assert_contains "rdsclient -a iam: postgres requires SSL" "$docker_section" "PGSSLMODE=require"
 
 out_content=$(cat "$WORK_DIR/out.log")
 assert_contains "rdsclient -a iam: reports found database" "$out_content" "Found database: standalone-postgres"
@@ -103,6 +107,43 @@ oracle_status=$?
 set -e
 assert_false "rdsclient: Oracle without DatabaseName fails" "$oracle_status"
 assert_contains "rdsclient: Oracle error message is specific" "$(cat "$WORK_DIR/oracle_out.log")" "Oracle requires it to connect"
+
+# --- Oracle: sqlplus prompts, so no credentials are acquired ---
+
+sed 's/"oracle-se2",/"oracle-se2", "DBName": "ORCL",/' "$WORK_DIR/oracle_instance.json" \
+  >"$WORK_DIR/oracle_named.json"
+
+oracle_run() {
+  : >"$STUB_LOG"
+  run_capture env \
+    FIXTURE_DB_INSTANCES="$WORK_DIR/oracle_named.json" \
+    FIXTURE_DB_CLUSTERS="$WORK_DIR/empty_clusters.json" \
+    "$REPO_DIR/rdsclient.sh" "$@" </dev/null
+}
+
+oracle_run -a iam
+assert_true "rdsclient oracle: exits successfully" "$RUN_STATUS"
+assert_eq "rdsclient oracle -a iam: no token is generated" "2" "$(count_calls aws)"
+assert_contains "rdsclient oracle: connects as the master user" "$(cat "$STUB_LOG")" "sqlplus
+admin@//ora.example.com:1521/ORCL"
+
+oracle_run -a secret -u scott
+assert_true "rdsclient oracle -u: exits successfully" "$RUN_STATUS"
+assert_contains "rdsclient oracle -u: connects as the given user" "$(cat "$STUB_LOG")" "scott@//ora.example.com:1521/ORCL"
+
+# --- a signal ends the run ---
+
+mkdir "$WORK_DIR/signal-bin"
+cat >"$WORK_DIR/signal-bin/docker" <<'SH'
+#!/bin/sh
+[ "$1" != "run" ] || kill -TERM "$PPID"
+SH
+chmod +x "$WORK_DIR/signal-bin/docker"
+run_capture env \
+  PATH="$WORK_DIR/signal-bin:$PATH" \
+  FIXTURE_DB_INSTANCES="$FIXTURES_DIR/instances_basic.json" \
+  "$REPO_DIR/rdsclient.sh" -a iam -c "select 1"
+assert_eq "rdsclient: TERM ends the run with status 143" "143" "$RUN_STATUS"
 
 # --- -i selection on a multi-match list ---
 # List order: standalone-postgres, analytics-cluster (writer), analytics-cluster (reader), multiaz-postgres-cluster.
@@ -208,6 +249,13 @@ assert_not_contains "rdsclient -c sqlserver: no TTY allocated" "$SQL_DOCKER" "-i
 
 sql_instance_run postgres
 assert_contains "rdsclient without -c: allocates a TTY" "$SQL_DOCKER" "-it"
+
+sql_instance_run postgres -u "a@b"
+assert_contains "rdsclient -u a@b: psql takes the user as its own argument" "$SQL_DOCKER" "-U
+a@b"
+
+sql_instance_run postgres -s false
+assert_not_contains "rdsclient -s false: SSL is not required" "$SQL_DOCKER" "PGSSLMODE"
 
 sql_instance_run oracle-se2 -c "$SQL_TEXT"
 assert_false "rdsclient -c oracle: rejected" "$RUN_STATUS"

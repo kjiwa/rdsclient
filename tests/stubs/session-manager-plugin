@@ -5,13 +5,13 @@
 
 set -eu
 
-if [ -n "${STUB_LOG:-}" ]; then
-  {
-    printf '=== session-manager-plugin ===\n'
-    for a in "$@"; do
-      printf '%s\n' "$a"
-    done
-  } >>"$STUB_LOG"
-fi
+# shellcheck source=../lib/stub.sh
+. "${0%/*}/../lib/stub.sh"
 
-exit 0
+main() {
+  stub_log_call session-manager-plugin "$@"
+
+  exit 0
+}
+
+main "$@"

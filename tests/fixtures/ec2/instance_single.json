@@ -1,0 +1,22 @@
+{
+  "Reservations": [
+    {
+      "Instances": [
+        {
+          "InstanceId": "i-0single00000000000",
+          "Tags": [
+            {
+              "Key": "Environment",
+              "Value": "prod"
+            },
+            {
+              "Key": "Name",
+              "Value": "solo-instance"
+            }
+          ],
+          "PublicIpAddress": "198.51.100.5"
+        }
+      ]
+    }
+  ]
+}

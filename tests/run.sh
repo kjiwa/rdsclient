@@ -1,8 +1,8 @@
 #!/bin/sh
 
-# Single entry point for the test suite: shellcheck, the shared-block drift
-# check, function-level unit tests, and stubbed end-to-end tests. Exits
-# non-zero if any of these fail. Runnable from any working directory.
+# Single entry point for the test suite: shellcheck, shfmt, dash syntax, the
+# shared-block and usage drift checks, unit tests, and stubbed end-to-end tests. Runnable
+# from any working directory.
 
 set -eu
 
@@ -38,29 +38,50 @@ run_script_suite() {
   record_result "$(basename "$_run_script")" "$_run_status"
 }
 
-run_shellcheck() {
-  section "shellcheck"
-  if command -v shellcheck >/dev/null 2>&1; then
-    set +e
-    shellcheck -s sh -x --source-path="$SCRIPT_DIR/lib" \
-      "$REPO_DIR"/*.sh \
-      "$SCRIPT_DIR"/*.sh \
-      "$SCRIPT_DIR"/unit/*.sh \
-      "$SCRIPT_DIR"/e2e/*.sh \
-      "$SCRIPT_DIR"/lib/*.sh \
-      "$SCRIPT_DIR"/stubs/*
-    _sc_status=$?
-    set -e
-    record_result "shellcheck" "$_sc_status"
-  else
-    echo "shellcheck not found on PATH; skipping (this is a hard requirement in CI)"
-    record_result "shellcheck (missing)" 1
+# run_tool_suite <tool> <label> <command...>
+run_tool_suite() {
+  _tool_suite_tool="$1"
+  _tool_suite_label="$2"
+  shift 2
+  section "$_tool_suite_label"
+  if ! command -v "$_tool_suite_tool" >/dev/null 2>&1; then
+    printf '%s not found on PATH\n' "$_tool_suite_tool"
+    record_result "$_tool_suite_label (missing $_tool_suite_tool)" 1
+    return 0
   fi
+  set +e
+  "$@"
+  _tool_suite_status=$?
+  set -e
+  record_result "$_tool_suite_label" "$_tool_suite_status"
+}
+
+lint_sh() {
+  shellcheck -s sh -x --source-path="$SCRIPT_DIR/lib" \
+    "$REPO_DIR"/*.sh \
+    "$REPO_DIR"/demo/docker-stub \
+    "$SCRIPT_DIR"/*.sh \
+    "$SCRIPT_DIR"/unit/*.sh \
+    "$SCRIPT_DIR"/e2e/*.sh \
+    "$SCRIPT_DIR"/lib/*.sh \
+    "$SCRIPT_DIR"/stubs/*
+}
+
+check_dash_syntax() {
+  _dash_syntax_status=0
+  for _dash_syntax_file in "$REPO_DIR"/*.sh; do
+    dash -n "$_dash_syntax_file" || _dash_syntax_status=1
+  done
+  return "$_dash_syntax_status"
 }
 
 main() {
-  run_shellcheck
+  run_tool_suite shellcheck "shellcheck" lint_sh
+  run_tool_suite shellcheck "shellcheck (bash)" shellcheck -s bash "$REPO_DIR/demo/env.sh"
+  run_tool_suite shfmt "shfmt" shfmt -i 2 -d "$REPO_DIR"
+  run_tool_suite dash "dash -n" check_dash_syntax
   run_script_suite "$SCRIPT_DIR/check-shared.sh"
+  run_script_suite "$SCRIPT_DIR/check-usage.sh"
 
   for _main_unit in "$SCRIPT_DIR"/unit/*.sh; do
     [ -f "$_main_unit" ] || continue

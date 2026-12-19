@@ -1,0 +1,5 @@
+jq # tool
+jq;id
+jq$(id)
+jq && id
+jq\

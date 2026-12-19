@@ -28,6 +28,8 @@ TARGET_DIR=""
 INSTALL_COMPLETION=""
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 readonly SCRIPT_DIR
+readonly SCRIPTS="awsenv ec2client rdsclient"
+readonly WRAPPERS="aws aws_completer session-manager-plugin"
 
 usage() {
   _usage_exit_code="${1:-1}"
@@ -84,17 +86,12 @@ validate_completion_shell() {
   fi
 }
 
-check_source_file() {
-  _check_file="$1"
-  if [ ! -f "$SCRIPT_DIR/$_check_file" ]; then
-    error_exit "Source file not found: $SCRIPT_DIR/$_check_file"
-  fi
-}
-
 validate_source_files() {
-  check_source_file "awsenv.sh"
-  check_source_file "ec2client.sh"
-  check_source_file "rdsclient.sh"
+  for _source_name in $SCRIPTS; do
+    if [ ! -f "$SCRIPT_DIR/$_source_name.sh" ]; then
+      error_exit "Source file not found: $SCRIPT_DIR/$_source_name.sh"
+    fi
+  done
 }
 
 create_target_directory() {
@@ -120,9 +117,9 @@ copy_and_rename() {
 }
 
 install_main_scripts() {
-  copy_and_rename "awsenv.sh" "awsenv"
-  copy_and_rename "ec2client.sh" "ec2client"
-  copy_and_rename "rdsclient.sh" "rdsclient"
+  for _main_name in $SCRIPTS; do
+    copy_and_rename "$_main_name.sh" "$_main_name"
+  done
 }
 
 create_wrapper_script() {
@@ -130,17 +127,26 @@ create_wrapper_script() {
   _wrapper_target="$TARGET_DIR/$_wrapper_name"
 
   printf "Creating wrapper: %s\n" "$_wrapper_name"
-  cat >"$_wrapper_target" <<EOF
+  cat >"$_wrapper_target" <<'EOF'
 #!/bin/sh
-exec "$TARGET_DIR/awsenv" "\$(basename "\$0")" "\$@"
+set -eu
+self=$0
+while [ -h "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+  /*) self=$link ;;
+  *) self=$(dirname "$self")/$link ;;
+  esac
+done
+exec "$(dirname "$self")/awsenv" "$(basename "$0")" "$@"
 EOF
   chmod +x "$_wrapper_target" || error_exit "Failed to set executable permission on $_wrapper_target"
 }
 
 install_wrapper_scripts() {
-  create_wrapper_script "aws"
-  create_wrapper_script "aws_completer"
-  create_wrapper_script "session-manager-plugin"
+  for _wrappers_name in $WRAPPERS; do
+    create_wrapper_script "$_wrappers_name"
+  done
 }
 
 get_user_home() {
@@ -218,28 +224,26 @@ install_shell_completion() {
 print_success() {
   printf "\nInstallation complete!\n"
   printf "\nInstalled to: %s\n" "$TARGET_DIR"
-  printf "  - awsenv\n"
-  printf "  - ec2client\n"
-  printf "  - rdsclient\n"
-  printf "  - aws (wrapper)\n"
-  printf "  - aws_completer (wrapper)\n"
-  printf "  - session-manager-plugin (wrapper)\n"
+  for _success_name in $SCRIPTS; do
+    printf "  - %s\n" "$_success_name"
+  done
+  for _success_name in $WRAPPERS; do
+    printf "  - %s (wrapper)\n" "$_success_name"
+  done
 
   if [ -n "$INSTALL_COMPLETION" ]; then
     printf "\nShell completion configured for: %s\n" "$INSTALL_COMPLETION"
   fi
+}
 
+verify_installation() {
   printf "\nVerifying installation:\n"
-  if "$TARGET_DIR/awsenv" aws --version >/dev/null 2>&1; then
+  if "$TARGET_DIR/aws" --version; then
     printf "  %s/aws --version ... OK\n" "$TARGET_DIR"
   else
     printf "  %s/aws --version ... WARNING: Verification failed\n" "$TARGET_DIR"
   fi
 }
-
-# ==============================================================================
-# Main Entry Point
-# ==============================================================================
 
 main() {
   parse_options "$@"
@@ -251,6 +255,7 @@ main() {
   install_wrapper_scripts
   install_shell_completion
   print_success
+  verify_installation
 }
 
 main "$@"

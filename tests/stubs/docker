@@ -13,27 +13,27 @@
 
 set -eu
 
-if [ -n "${STUB_LOG:-}" ]; then
-  {
-    printf '=== docker ===\n'
-    for a in "$@"; do
-      printf '%s\n' "$a"
-    done
-  } >>"$STUB_LOG"
-fi
+# shellcheck source=../lib/stub.sh
+. "${0%/*}/../lib/stub.sh"
 
-case "${1:-}" in
-image)
-  [ "${STUB_DOCKER_IMAGE_EXISTS:-0}" = "1" ] && exit 0
-  exit 1
-  ;;
-build)
-  if [ "${STUB_DOCKER_BUILD_STDOUT_NOISE:-0}" = "1" ]; then
-    printf 'SIMULATED_BUILD_PROGRESS\n'
-  fi
-  exit 0
-  ;;
-*)
-  exit 0
-  ;;
-esac
+main() {
+  stub_log_call docker "$@"
+
+  case "${1:-}" in
+  image)
+    [ "${STUB_DOCKER_IMAGE_EXISTS:-0}" = "1" ] && exit 0
+    exit 1
+    ;;
+  build)
+    if [ "${STUB_DOCKER_BUILD_STDOUT_NOISE:-0}" = "1" ]; then
+      printf 'SIMULATED_BUILD_PROGRESS\n'
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+  esac
+}
+
+main "$@"
