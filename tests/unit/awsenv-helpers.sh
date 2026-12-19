@@ -32,6 +32,7 @@ load_script_functions "$REPO_DIR/awsenv.sh" "$TMP_SCRIPT"
 # allocates_tty <mode>
 allocates_tty() {
   # A fresh shell: AWSENV_TTY is read once, when the script loads.
+  # shellcheck disable=SC2016
   run_capture env AWSENV_TTY="$1" sh -c '. "$1"; should_allocate_tty' sh "$TMP_SCRIPT" </dev/null
 }
 

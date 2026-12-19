@@ -73,6 +73,7 @@ for link in absolute relative chain; do
   # The wrapper passes its own name on, so the link must be named aws.
   ln -sf "../elsewhere/aws-$link" "$WORK_DIR/links/aws"
   : >"$STUB_LOG"
+  # shellcheck disable=SC2016
   run_capture sh -c 'cd "$1" && "$2" --version' sh "$WORK_DIR/home" "$WORK_DIR/links/aws"
   assert_true "$link symlink to the aws wrapper: exits successfully" "$RUN_STATUS"
   assert_contains "$link symlink to the aws wrapper: invokes docker" "$(cat "$STUB_LOG")" "=== docker ==="
