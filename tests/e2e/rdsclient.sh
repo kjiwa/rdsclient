@@ -243,6 +243,16 @@ assert_contains "rdsclient -c mysql: SQL is one argv element" "$SQL_DOCKER" "$SQ
 assert_contains "rdsclient -c mysql: passes -e" "$SQL_DOCKER" "-e
 $SQL_TEXT"
 assert_not_contains "rdsclient -c mysql: no TTY allocated" "$SQL_DOCKER" "-it"
+assert_contains "rdsclient -a iam mysql: the token goes through the cleartext plugin" "$SQL_DOCKER" "--enable-cleartext-plugin"
+
+: >"$STUB_LOG"
+run_capture env \
+  FIXTURE_DB_INSTANCES="$FIXTURES_DIR/instances_with_secret.json" \
+  FIXTURE_DB_CLUSTERS="$WORK_DIR/empty_clusters.json" \
+  "$REPO_DIR/rdsclient.sh" -a secret -c "$SQL_TEXT" </dev/null
+assert_true "rdsclient -a secret mysql: exits successfully" "$RUN_STATUS"
+assert_not_contains "rdsclient -a secret mysql: a password does not enable the cleartext plugin" \
+  "$(cat "$STUB_LOG")" "--enable-cleartext-plugin"
 
 sql_instance_run sqlserver-se -c "$SQL_TEXT"
 assert_true "rdsclient -c sqlserver: exits successfully" "$RUN_STATUS"

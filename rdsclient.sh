@@ -585,6 +585,8 @@ connect_to_mysql() {
   set -- mysql -h "$ENDPOINT" -P "$PORT" -u "$FINAL_USER"
   [ -n "$DB_NAME" ] && set -- "$@" -D "$DB_NAME"
   [ "$SSL_MODE" = "true" ] && set -- "$@" --ssl-mode=REQUIRED
+  # The server's IAM plugin takes the token as a cleartext password.
+  [ "$AUTH_TYPE" = "iam" ] && set -- "$@" --enable-cleartext-plugin
   if [ -n "$SQL_COMMAND" ]; then
     set -- "$@" -e "$SQL_COMMAND"
   fi
