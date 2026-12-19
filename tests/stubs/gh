@@ -1,0 +1,29 @@
+#!/bin/sh
+
+# Stub gh for tests. Logs its full argv to $STUB_LOG (if set).
+#
+#   FIXTURE_GH_RELEASE=<file>     printed by `gh api`
+#   STUB_GH_API_FAILS=1           makes `gh api` exit 1
+#   FIXTURE_GH_ISSUE_NUMBER=<n>   printed by `gh issue list` (an open issue);
+#                                 unset prints nothing (no open issue)
+
+set -eu
+
+# shellcheck source=../lib/stub.sh
+. "${0%/*}/../lib/stub.sh"
+
+main() {
+  stub_log_call gh "$@"
+
+  case "${1:-} ${2:-}" in
+  "api "*)
+    [ "${STUB_GH_API_FAILS:-0}" != "1" ] || exit 1
+    cat "$FIXTURE_GH_RELEASE"
+    ;;
+  "issue list")
+    printf '%s' "${FIXTURE_GH_ISSUE_NUMBER:-}"
+    ;;
+  esac
+}
+
+main "$@"

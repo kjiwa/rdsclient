@@ -31,14 +31,18 @@ This is the complete reference; for the overview, quick start, and installation,
 |--------|--------|-------|--------------|
 | PostgreSQL / Aurora PostgreSQL (standalone, Aurora, or Multi-AZ cluster) | psql | `postgres:alpine` | IAM, Secret, Manual |
 | MySQL / Aurora MySQL / MariaDB (standalone, Aurora, or Multi-AZ cluster) | mysql | `mysql:latest` | IAM, Secret, Manual |
-| Oracle (EE, SE2, CDB variants) | sqlplus | `container-registry.oracle.com/database/instantclient:latest` | `sqlplus` password prompt |
-| SQL Server (EE, SE, EX, Web) | sqlcmd | `mcr.microsoft.com/mssql-tools18/mssql-tools` | Secret, Manual |
+| Oracle (EE, SE2, CDB variants) | sqlplus | `ghcr.io/oracle/oraclelinux9-instantclient:23` | `sqlplus` password prompt |
+| SQL Server (EE, SE, EX, Web) | sqlcmd | `rdsclient-sqlcmd:<tag>`, built locally | Secret, Manual |
 
 Databases of other engines, and databases without an endpoint, are not listed.
 
-SSL is on by default. `-s false` stops requiring it for psql and mysql, which then apply their own defaults, and passes `-N o` to sqlcmd.
+Docker reuses an image it already holds; `docker pull <image>` updates a client.
 
-**Oracle**: `sqlplus` prompts for the password itself, as `-u` or else the master user. `-a` and `-s` have no effect, and `-c` is rejected.
+SSL is on by default. `-s false` stops requiring it for psql and mysql, which then apply their own defaults, and passes `-N o` to sqlcmd in place of `-N m`.
+
+**Oracle**: `sqlplus` prompts for the password itself, as `-u` or else the master user. `-a` and `-s` have no effect, and `-c` is rejected. The image is published for `linux/amd64` only and runs emulated on other hosts.
+
+**SQL Server**: the first connection builds `rdsclient-sqlcmd:<tag>` from `alpine:latest` and the [go-sqlcmd](https://github.com/microsoft/go-sqlcmd) release named by `SQLCMD_VERSION` in `rdsclient.sh`, checked against its pinned SHA-256. `<tag>` is a `cksum` checksum of the generated Dockerfile, so a new pin builds a new image. Superseded images remain until removed: `docker image ls rdsclient-sqlcmd`, then `docker image rm`.
 
 ## Usage
 

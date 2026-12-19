@@ -32,6 +32,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pipx run zizmor==1.30.1 .github/workflows/
 
+  images:
+    name: Images (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check image references and the SQL Server client build
+        run: ./tests/check-images.sh
+
   one-language:
     uses: kjiwa/.github/.github/workflows/one-language.yml@main
 

@@ -119,6 +119,16 @@ assert_eq "auth: then IAM" "iam" "$(resolved_auth psql "" "" true arn)"
 assert_eq "auth: then secret" "secret" "$(resolved_auth psql "" "" false arn)"
 assert_eq "auth: then manual" "manual" "$(resolved_auth psql "" "" false "")"
 
+# --- sqlcmd image: every build input is in the Dockerfile text ---
+
+dockerfile=$(create_sqlcmd_dockerfile)
+assert_contains "sqlcmd dockerfile: names the base image" "$dockerfile" "FROM $SQLCMD_BASE_IMAGE"
+assert_contains "sqlcmd dockerfile: passes the version as a build argument" "$dockerfile" "ARG SQLCMD_VERSION=\"$SQLCMD_VERSION\""
+assert_contains "sqlcmd dockerfile: holds the amd64 checksum" "$dockerfile" "ARG SQLCMD_SHA256_AMD64=\"$SQLCMD_SHA256_AMD64\""
+assert_contains "sqlcmd dockerfile: holds the arm64 checksum" "$dockerfile" "ARG SQLCMD_SHA256_ARM64=\"$SQLCMD_SHA256_ARM64\""
+assert_eq "sqlcmd checksums: two distinct sha256 values" "2" \
+  "$(printf '%s\n' "$SQLCMD_SHA256_AMD64" "$SQLCMD_SHA256_ARM64" | sort -u | grep -c -E '^[0-9a-f]{64}$')"
+
 # --- an interrupted password prompt restores terminal echo ---
 
 set +e

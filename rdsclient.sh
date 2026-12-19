@@ -33,8 +33,13 @@ readonly FIELD_SEPARATOR
 
 readonly POSTGRES_IMAGE="postgres:alpine"
 readonly MYSQL_IMAGE="mysql:latest"
-readonly ORACLE_IMAGE="container-registry.oracle.com/database/instantclient:latest"
-readonly SQLSERVER_IMAGE="mcr.microsoft.com/mssql-tools18/mssql-tools"
+readonly ORACLE_IMAGE="ghcr.io/oracle/oraclelinux9-instantclient:23"
+# The only platform the Oracle image is published for; other hosts emulate it.
+readonly ORACLE_PLATFORM="linux/amd64"
+readonly SQLCMD_BASE_IMAGE="alpine:latest"
+readonly SQLCMD_VERSION="1.11.0"
+readonly SQLCMD_SHA256_AMD64="2e41111d2e00782d50b9f8887bf603890af1e85e308708703e4ce27dc3c410e7"
+readonly SQLCMD_SHA256_ARM64="9e8540e7d8e6d9941a73846b7cf9bbbe20d20b2abb9b0f0fa43fdc35ea9f157f"
 
 # Fields: id, engine, endpoint, kind, port, database, master user, IAM enabled,
 # secret ARN, client.
@@ -593,20 +598,65 @@ connect_to_oracle() {
   [ -z "$DB_NAME" ] && error_exit "Failed to retrieve Oracle service name (DatabaseName). Oracle requires it to connect"
 
   printf "sqlplus will prompt for the password interactively.\n" >&2
-  run_client "$ORACLE_IMAGE" \
+  run_client --platform "$ORACLE_PLATFORM" "$ORACLE_IMAGE" \
     sqlplus "$FINAL_USER@//$ENDPOINT:$PORT/$DB_NAME"
 }
 
+# --- BEGIN SHARED: hash_text ---
+hash_text() {
+  printf "%s" "$1" | cksum | awk '{print $1}'
+}
+# --- END SHARED: hash_text ---
+
+# --- BEGIN SHARED: image_exists ---
+image_exists() {
+  docker image inspect "$1" >/dev/null 2>&1
+}
+# --- END SHARED: image_exists ---
+
+# go-sqlcmd ships one tarball per architecture, so the build asks for the
+# image's architecture, not the host's.
+create_sqlcmd_dockerfile() {
+  printf 'FROM %s\nARG SQLCMD_VERSION="%s"\nARG SQLCMD_SHA256_AMD64="%s"\nARG SQLCMD_SHA256_ARM64="%s"\n' \
+    "$SQLCMD_BASE_IMAGE" "$SQLCMD_VERSION" "$SQLCMD_SHA256_AMD64" "$SQLCMD_SHA256_ARM64"
+  cat <<'EOF'
+RUN case "$(uname -m)" in \
+    aarch64 | arm64) _sqlcmd_arch=arm64 _sqlcmd_sha256=$SQLCMD_SHA256_ARM64 ;; \
+    *) _sqlcmd_arch=amd64 _sqlcmd_sha256=$SQLCMD_SHA256_AMD64 ;; \
+    esac && \
+    wget -q -O /tmp/sqlcmd.tar.bz2 \
+    "https://github.com/microsoft/go-sqlcmd/releases/download/v${SQLCMD_VERSION}/sqlcmd-linux-${_sqlcmd_arch}.tar.bz2" && \
+    printf '%s  /tmp/sqlcmd.tar.bz2\n' "$_sqlcmd_sha256" | sha256sum -c - && \
+    tar -xjf /tmp/sqlcmd.tar.bz2 -C /usr/local/bin sqlcmd && \
+    rm -f /tmp/sqlcmd.tar.bz2
+EOF
+}
+
+# Prints the image name. Build output goes to stderr.
+ensure_sqlcmd_image() {
+  _ensure_dockerfile=$(create_sqlcmd_dockerfile)
+  _ensure_tag=$(hash_text "$_ensure_dockerfile")
+  _ensure_image="rdsclient-sqlcmd:$_ensure_tag"
+
+  if ! image_exists "$_ensure_image"; then
+    printf "Building SQL Server client image: %s\n" "$_ensure_image" >&2
+    printf "%s\n" "$_ensure_dockerfile" | docker build --pull -t "$_ensure_image" - >&2 || return 1
+  fi
+
+  printf "%s" "$_ensure_image"
+}
+
 connect_to_sqlserver() {
+  _sqlserver_image=$(ensure_sqlcmd_image) || error_exit "Failed to build the SQL Server client image"
+
   export SQLCMDPASSWORD="$FINAL_PASSWORD"
   set -- sqlcmd -S "$ENDPOINT,$PORT" -U "$FINAL_USER"
   [ -n "$DB_NAME" ] && set -- "$@" -d "$DB_NAME"
 
-  # sqlcmd encrypts the connection by default; -C trusts the server
-  # certificate (needed for RDS's certificate chain). SSL_MODE=false uses
-  # -N o to disable encryption while still trusting the cert.
+  # -C trusts the server certificate: the image holds no RDS certificate
+  # authority.
   if [ "$SSL_MODE" = "true" ]; then
-    set -- "$@" -C
+    set -- "$@" -N m -C
   else
     set -- "$@" -N o -C
   fi
@@ -615,7 +665,7 @@ connect_to_sqlserver() {
     set -- "$@" -b -Q "$SQL_COMMAND"
   fi
 
-  run_client -e SQLCMDPASSWORD "$SQLSERVER_IMAGE" "$@"
+  run_client -e SQLCMDPASSWORD "$_sqlserver_image" "$@"
 }
 
 connect_database() {
