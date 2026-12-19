@@ -86,24 +86,44 @@ challenge_field() {
   tr -d '\r' <"$WORK_DIR/headers" | sed -n "s/^[Ww][Ww][Ww]-[Aa]uthenticate:.*$1=\"\([^\"]*\)\".*/\1/p"
 }
 
-# Prints the pull token the registry grants without credentials, if any.
-anonymous_token() {
+# Asks for the pull token a registry grants without credentials. Prints the
+# token endpoint's HTTP status; the token, if one came, lands in
+# $WORK_DIR/token.
+request_anonymous_token() {
+  : >"$WORK_DIR/token"
   _token_realm=$(challenge_field realm)
-  [ -n "$_token_realm" ] || return 0
+  if [ -z "$_token_realm" ]; then
+    printf '401'
+    return 0
+  fi
+
   _token_service=$(challenge_field service)
   _token_scope=$(challenge_field scope)
-  _token_json=$(curl -fsS --max-time "$TIMEOUT" -G --data-urlencode "service=$_token_service" \
-    --data-urlencode "scope=$_token_scope" "$_token_realm" 2>/dev/null) || return 0
-  printf '%s' "$_token_json" | jq -r '.token // .access_token // empty'
+  _token_code=$(curl -s -o "$WORK_DIR/token.json" -w '%{http_code}' --max-time "$TIMEOUT" -G \
+    --data-urlencode "service=$_token_service" --data-urlencode "scope=$_token_scope" \
+    "$_token_realm") || true
+  if [ "$_token_code" = "200" ]; then
+    jq -r '.token // .access_token // empty' "$WORK_DIR/token.json" >"$WORK_DIR/token" 2>/dev/null || true
+  fi
+  printf '%s' "$_token_code"
 }
 
-# Prints the HTTP status of an anonymous request for the image's manifest.
+# Prints the HTTP status of an anonymous request for the image's manifest: the
+# token endpoint's when it issued no token, 000 when it answered without one.
 manifest_status() {
   _status_url=$(manifest_url "$1")
   _status_code=$(head_manifest "$_status_url")
-  if [ "$_status_code" = "401" ]; then
-    _status_token=$(anonymous_token)
-    [ -z "$_status_token" ] || _status_code=$(head_manifest "$_status_url" "$_status_token")
+  if [ "$_status_code" != "401" ]; then
+    printf '%s' "$_status_code"
+    return 0
+  fi
+
+  _status_code=$(request_anonymous_token)
+  _status_token=$(cat "$WORK_DIR/token")
+  if [ -n "$_status_token" ]; then
+    _status_code=$(head_manifest "$_status_url" "$_status_token")
+  elif [ "$_status_code" = "200" ]; then
+    _status_code="000"
   fi
   printf '%s' "$_status_code"
 }

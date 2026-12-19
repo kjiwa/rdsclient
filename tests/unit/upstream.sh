@@ -47,9 +47,10 @@ assert_contains "check-pins: prints the amd64 digest" "$RUN_STDOUT" \
 assert_contains "check-pins: prints the arm64 digest" "$RUN_STDOUT" \
   'SQLCMD_SHA256_ARM64="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"'
 
-stub_run FIXTURE_GH_RELEASE="$FIXTURES_DIR/release_no_linux.json" "$TESTS_DIR/check-pins.sh"
-assert_eq "check-pins: a release without Linux tarballs exits 2" "2" "$RUN_STATUS"
+stub_run FIXTURE_GH_RELEASE="$FIXTURES_DIR/release_no_digest.json" "$TESTS_DIR/check-pins.sh"
+assert_eq "check-pins: a release without tarball digests exits 2" "2" "$RUN_STATUS"
 assert_contains "check-pins: says what the release lacks" "$RUN_STDOUT" "lacks a Linux tarball digest"
+assert_not_contains "check-pins: a null digest is not a checksum" "$RUN_STDOUT" "null"
 
 stub_run STUB_GH_API_FAILS=1 "$TESTS_DIR/check-pins.sh"
 assert_eq "check-pins: an unreadable release exits 2" "2" "$RUN_STATUS"

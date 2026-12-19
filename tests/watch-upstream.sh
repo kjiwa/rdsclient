@@ -39,7 +39,8 @@ run_check() {
 }
 
 open_issue_number() {
-  gh issue list --state open --label "$ISSUE_LABEL" --json number --jq '.[0].number // empty'
+  gh issue list --state open --label "$ISSUE_LABEL" --json number,title \
+    --jq "map(select(.title == \"$ISSUE_TITLE\")) | .[0].number // empty"
 }
 
 issue_body() {

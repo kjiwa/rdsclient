@@ -29,7 +29,7 @@ pinned_version() {
 
 # asset_digest <release-json> <asset-name>
 asset_digest() {
-  printf '%s' "$1" | jq -r --arg name "$2" '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")'
+  printf '%s' "$1" | jq -r --arg name "$2" '.assets[] | select(.name == $name) | .digest // empty | ltrimstr("sha256:")'
 }
 
 # report_newer <pinned> <latest> <release-json>

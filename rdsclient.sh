@@ -622,7 +622,8 @@ create_sqlcmd_dockerfile() {
   cat <<'EOF'
 RUN case "$(uname -m)" in \
     aarch64 | arm64) _sqlcmd_arch=arm64 _sqlcmd_sha256=$SQLCMD_SHA256_ARM64 ;; \
-    *) _sqlcmd_arch=amd64 _sqlcmd_sha256=$SQLCMD_SHA256_AMD64 ;; \
+    x86_64 | amd64) _sqlcmd_arch=amd64 _sqlcmd_sha256=$SQLCMD_SHA256_AMD64 ;; \
+    *) echo "go-sqlcmd has no build for $(uname -m)" >&2; exit 1 ;; \
     esac && \
     wget -q -O /tmp/sqlcmd.tar.bz2 \
     "https://github.com/microsoft/go-sqlcmd/releases/download/v${SQLCMD_VERSION}/sqlcmd-linux-${_sqlcmd_arch}.tar.bz2" && \

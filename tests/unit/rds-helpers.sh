@@ -126,6 +126,8 @@ assert_contains "sqlcmd dockerfile: names the base image" "$dockerfile" "FROM $S
 assert_contains "sqlcmd dockerfile: passes the version as a build argument" "$dockerfile" "ARG SQLCMD_VERSION=\"$SQLCMD_VERSION\""
 assert_contains "sqlcmd dockerfile: holds the amd64 checksum" "$dockerfile" "ARG SQLCMD_SHA256_AMD64=\"$SQLCMD_SHA256_AMD64\""
 assert_contains "sqlcmd dockerfile: holds the arm64 checksum" "$dockerfile" "ARG SQLCMD_SHA256_ARM64=\"$SQLCMD_SHA256_ARM64\""
+assert_contains "sqlcmd dockerfile: matches amd64 by name" "$dockerfile" "x86_64 | amd64) _sqlcmd_arch=amd64"
+assert_contains "sqlcmd dockerfile: refuses an architecture without a release" "$dockerfile" ">&2; exit 1 ;;"
 assert_eq "sqlcmd checksums: two distinct sha256 values" "2" \
   "$(printf '%s\n' "$SQLCMD_SHA256_AMD64" "$SQLCMD_SHA256_ARM64" | sort -u | grep -c -E '^[0-9a-f]{64}$')"
 
