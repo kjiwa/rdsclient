@@ -219,17 +219,21 @@ validate_package_names() {
   esac
 }
 
+# --- BEGIN SHARED: hash_text ---
 hash_text() {
   printf "%s" "$1" | cksum | awk '{print $1}'
 }
+# --- END SHARED: hash_text ---
 
 generate_image_name() {
   printf "%s:%s" "$IMAGE_PREFIX" "$(hash_text "$1")"
 }
 
+# --- BEGIN SHARED: image_exists ---
 image_exists() {
   docker image inspect "$1" >/dev/null 2>&1
 }
+# --- END SHARED: image_exists ---
 
 # session-manager-plugin ships per-architecture RPMs, so the build asks for the
 # image's architecture, not the host's.

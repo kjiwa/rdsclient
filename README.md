@@ -105,6 +105,8 @@ A fixture-based test suite in [tests/](tests/) stubs `aws`, `docker`, `ssh`, and
 ./tests/run.sh
 ```
 
+Two checks reach the network and stay out of `./tests/run.sh`. `tests/check-images.sh` (Docker, curl, jq) confirms that every image the scripts name resolves without a registry login and that the SQL Server client image builds; CI runs it on every pull request. `tests/check-pins.sh` (gh, jq) compares the go-sqlcmd pin with the latest release. A weekly workflow runs both and tracks what they find in one issue.
+
 In the root scripts, which stay standalone, a non-shell program longer than one line is a `readonly` quoted constant; data reaches it through the language's own parameters, never by shell interpolation. Under `tests/`, such a program has its own file. The one-language CI check does not see inside the constants.
 
 The demo GIF above is generated from the same stub harness — see [demo/](demo/).

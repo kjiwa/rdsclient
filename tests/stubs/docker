@@ -10,6 +10,7 @@
 #                                    noise to its OWN stdout, simulating the
 #                                    classic builder, to verify callers
 #                                    redirect it away from captured output.
+#   STUB_DOCKER_BUILD_FAILS=1        makes `docker build` exit 1.
 
 set -eu
 
@@ -28,6 +29,7 @@ main() {
     if [ "${STUB_DOCKER_BUILD_STDOUT_NOISE:-0}" = "1" ]; then
       printf 'SIMULATED_BUILD_PROGRESS\n'
     fi
+    [ "${STUB_DOCKER_BUILD_FAILS:-0}" != "1" ] || exit 1
     exit 0
     ;;
   *)

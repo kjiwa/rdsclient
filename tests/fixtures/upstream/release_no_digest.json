@@ -1,0 +1,7 @@
+{
+  "tag_name": "v9.9.9",
+  "assets": [
+    {"name": "sqlcmd-linux-amd64.tar.bz2", "digest": null},
+    {"name": "sqlcmd-linux-arm64.tar.bz2", "digest": null}
+  ]
+}

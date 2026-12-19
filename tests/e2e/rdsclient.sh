@@ -126,6 +126,10 @@ assert_true "rdsclient oracle: exits successfully" "$RUN_STATUS"
 assert_eq "rdsclient oracle -a iam: no token is generated" "2" "$(count_calls aws)"
 assert_contains "rdsclient oracle: connects as the master user" "$(cat "$STUB_LOG")" "sqlplus
 admin@//ora.example.com:1521/ORCL"
+assert_contains "rdsclient oracle: asks for the platform the image is published for" "$(cat "$STUB_LOG")" "--platform
+linux/amd64
+ghcr.io/oracle/oraclelinux9-instantclient:23
+sqlplus"
 
 oracle_run -a secret -u scott
 assert_true "rdsclient oracle -u: exits successfully" "$RUN_STATUS"
@@ -239,6 +243,16 @@ assert_contains "rdsclient -c mysql: SQL is one argv element" "$SQL_DOCKER" "$SQ
 assert_contains "rdsclient -c mysql: passes -e" "$SQL_DOCKER" "-e
 $SQL_TEXT"
 assert_not_contains "rdsclient -c mysql: no TTY allocated" "$SQL_DOCKER" "-it"
+assert_contains "rdsclient -a iam mysql: the token goes through the cleartext plugin" "$SQL_DOCKER" "--enable-cleartext-plugin"
+
+: >"$STUB_LOG"
+run_capture env \
+  FIXTURE_DB_INSTANCES="$FIXTURES_DIR/instances_with_secret.json" \
+  FIXTURE_DB_CLUSTERS="$WORK_DIR/empty_clusters.json" \
+  "$REPO_DIR/rdsclient.sh" -a secret -c "$SQL_TEXT" </dev/null
+assert_true "rdsclient -a secret mysql: exits successfully" "$RUN_STATUS"
+assert_not_contains "rdsclient -a secret mysql: a password does not enable the cleartext plugin" \
+  "$(cat "$STUB_LOG")" "--enable-cleartext-plugin"
 
 sql_instance_run sqlserver-se -c "$SQL_TEXT"
 assert_true "rdsclient -c sqlserver: exits successfully" "$RUN_STATUS"
@@ -246,6 +260,43 @@ assert_contains "rdsclient -c sqlserver: aborts on error and passes -Q" "$SQL_DO
 -Q
 $SQL_TEXT"
 assert_not_contains "rdsclient -c sqlserver: no TTY allocated" "$SQL_DOCKER" "-it"
+assert_contains "rdsclient sqlserver: requires encryption" "$SQL_DOCKER" "-N
+m
+-C"
+assert_eq "rdsclient sqlserver: builds the client image when it is missing" "1" "$(grep -c '^build$' "$STUB_LOG")"
+set +e
+awk 'previous == "SQLCMDPASSWORD" && /^rdsclient-sqlcmd:[0-9]+$/ { found = 1 } { previous = $0 } END { exit !found }' "$STUB_LOG"
+sqlcmd_image_status=$?
+set -e
+assert_true "rdsclient sqlserver: runs the built image" "$sqlcmd_image_status"
+
+sql_instance_run sqlserver-se -s false -c "$SQL_TEXT"
+assert_contains "rdsclient sqlserver -s false: encryption is optional" "$SQL_DOCKER" "-N
+o
+-C"
+
+export STUB_DOCKER_IMAGE_EXISTS=1
+sql_instance_run sqlserver-se -c "$SQL_TEXT"
+unset STUB_DOCKER_IMAGE_EXISTS
+assert_true "rdsclient sqlserver (image present): exits successfully" "$RUN_STATUS"
+assert_eq "rdsclient sqlserver: does not rebuild a present image" "0" "$(grep -c '^build$' "$STUB_LOG")"
+
+export STUB_DOCKER_BUILD_FAILS=1
+sql_instance_run sqlserver-se -c "$SQL_TEXT"
+unset STUB_DOCKER_BUILD_FAILS
+assert_false "rdsclient sqlserver: a failed build ends the run" "$RUN_STATUS"
+assert_contains "rdsclient sqlserver: a failed build is reported" "$RUN_STDOUT" "Failed to build the SQL Server client image"
+assert_eq "rdsclient sqlserver: no client runs after a failed build" "0" "$(grep -c '^run$' "$STUB_LOG")"
+
+: >"$STUB_LOG"
+sqlcmd_stdout=$(env \
+  STUB_DOCKER_BUILD_STDOUT_NOISE=1 \
+  FIXTURE_DB_INSTANCES="$WORK_DIR/sql_instance.json" \
+  FIXTURE_DB_CLUSTERS="$WORK_DIR/empty_clusters.json" \
+  FIXTURE_IAM_TOKEN="sqltoken" \
+  "$REPO_DIR/rdsclient.sh" -a iam -c "$SQL_TEXT" 2>/dev/null </dev/null)
+assert_eq "rdsclient sqlserver: the build ran" "1" "$(grep -c '^build$' "$STUB_LOG")"
+assert_not_contains "rdsclient sqlserver: build output stays off stdout" "$sqlcmd_stdout" "SIMULATED_BUILD_PROGRESS"
 
 sql_instance_run postgres
 assert_contains "rdsclient without -c: allocates a TTY" "$SQL_DOCKER" "-it"
